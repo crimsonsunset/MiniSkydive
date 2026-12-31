@@ -251,6 +251,13 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Drag between two display points, without keeping them inside the active window like model commands are.
+     * Used over adb to check whether an app gesture can reach an XR window's own handle.
+     */
+    suspend fun dragOnDisplay(x1: Float, y1: Float, x2: Float, y2: Float): Boolean =
+        dispatchSinglePath(Path().apply { moveTo(x1, y1); lineTo(x2, y2) }, durationMs = 1000L)
+
     private suspend fun dispatchSinglePath(path: Path, durationMs: Long): Boolean {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))

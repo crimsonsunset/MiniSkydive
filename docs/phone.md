@@ -23,6 +23,7 @@ android/install_app.sh <adb-serial> --no-build   # reuse dist/MiniSkydive-Androi
 - To set the model at the same time, put `MINISKYDIVE_LLM_BASE_URL`, `MINISKYDIVE_LLM_MODEL` and `MINISKYDIVE_LLM_API_KEY` in `~/.config/miniskydive/env` (`chmod 600`). The key is sent over stdin and is never printed. Without that file, the settings on the device stay as they are.
 - Send a typed command from the computer: `printf 'Open Settings' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/command`
 - Read the steps and timing of the last command: `adb -s <serial> shell content read --uri content://ai.miniskydive.app.adb/trace`
+- Send one raw drag in display pixels, for example to test an XR window handle: `printf '960 200 1300 200' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/drag`. The result is in `adb -s <serial> logcat -d -s MiniSkydive`
 
 ---
 

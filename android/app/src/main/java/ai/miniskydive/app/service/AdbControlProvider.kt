@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.util.concurrent.Executors
@@ -19,6 +20,7 @@ import java.util.concurrent.Executors
  *
  * - write `settings`: JSON with any of `base_url`, `model`, `api_key`, `tts`, `window_capture`
  * - write `command`: the text to run, or nothing to only start the companion. `?fresh=1` clears the conversation first
+ * - write `drag`: `x1 y1 x2 y2` in display pixels, sent as an app gesture. The result goes to logcat
  * - read `trace`: timing of the latest task as JSON
  */
 class AdbControlProvider : ContentProvider() {
@@ -32,6 +34,7 @@ class AdbControlProvider : ContentProvider() {
         val handler: (String) -> Unit = when (uri.lastPathSegment) {
             "settings" -> ::applySettings
             "command" -> { text -> runCommand(text, uri.getQueryParameter("fresh") == "1") }
+            "drag" -> ::runDrag
             "trace" -> { _ -> }
             else -> throw FileNotFoundException("Unknown path")
         }
@@ -70,6 +73,13 @@ class AdbControlProvider : ContentProvider() {
         if (fields.has("window_capture")) {
             MiniSkydiveAccessibilityService.forceWindowCapture = fields.getBoolean("window_capture")
         }
+    }
+
+    /** Send one raw drag and log whether Android completed it. */
+    private fun runDrag(text: String) {
+        val (x1, y1, x2, y2) = text.split(Regex("\\s+")).map { it.toFloat() }
+        val completed = runBlocking { MiniSkydiveAccessibilityService.activeInstance?.dragOnDisplay(x1, y1, x2, y2) }
+        Log.i("MiniSkydive", "adb drag $text completed=$completed")
     }
 
     /** Start the companion if needed and hand it a typed command. */
