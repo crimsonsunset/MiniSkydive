@@ -196,6 +196,8 @@ class SkydiveMobileBrain(
         var lastExecutedCmd: ActionCommand? = null
         var duplicateActionStreak = 0
         var reflectionHint = ""
+        var lastActionWorked = true
+        var previousSnap: ScreenSnapshot? = null
 
         while (totalSteps < maxSteps) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -211,12 +213,15 @@ class SkydiveMobileBrain(
             }
 
             val promptSnap = applyCrosshairIfNeeded(rawSnap, lastExecutedCmd)
+            val isScreenUnchanged = previousSnap?.jpegBytes?.contentEquals(rawSnap.jpegBytes) == true
+            previousSnap = rawSnap
             val userTurnPrompt = buildFastStepPrompt(
                 goal = goal,
                 snap = promptSnap,
                 stepIndex = totalSteps,
                 lastCmd = lastExecutedCmd,
                 planHint = reflectionHint,
+                actionNote = describeLastAction(lastActionWorked, isScreenUnchanged),
             )
             memory.appendUser(userTurnPrompt, promptSnap)
             val messages = memory.buildOpenAIMessages()
@@ -315,7 +320,7 @@ class SkydiveMobileBrain(
                             duplicateActionStreak = 0
                         }
                         if (runGeneration.get() != myGen || isShutdown.get()) return
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -331,7 +336,7 @@ class SkydiveMobileBrain(
                         }
                     }
                     "type" -> {
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -359,7 +364,7 @@ class SkydiveMobileBrain(
                         } else {
                             duplicateActionStreak = 0
                         }
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -378,7 +383,7 @@ class SkydiveMobileBrain(
                             } else {
                                 duplicateActionStreak = 0
                             }
-                            bridge.executeAction(cmd, rawSnap)
+                            lastActionWorked = bridge.executeAction(cmd, rawSnap)
                             lastExecutedCmd = cmd
                             didUiMutationInTurn = true
                             totalSteps++
@@ -467,12 +472,23 @@ class SkydiveMobileBrain(
         }
     }
 
+    /** Tell the model when its previous action did nothing, so it stops or tries something else. */
+    private fun describeLastAction(worked: Boolean, isScreenUnchanged: Boolean): String {
+        if (!worked) return "The previous action FAILED. Do not assume it happened."
+        if (isScreenUnchanged) {
+            return "The screen did NOT change after the previous action. Do not repeat it: " +
+                "a list that no longer scrolls is at its end, and a tap that did nothing missed its target."
+        }
+        return ""
+    }
+
     private fun buildFastStepPrompt(
         goal: String,
         snap: ScreenSnapshot,
         stepIndex: Int,
         lastCmd: ActionCommand?,
         planHint: String,
+        actionNote: String,
     ): String {
         val sb = StringBuilder()
         sb.append("[MODE: FAST_ACTION]\n")
@@ -486,6 +502,7 @@ class SkydiveMobileBrain(
                 ""
             }
             sb.append("Previous action: `${lastCmd.raw}`$crossNote.\n")
+            if (actionNote.isNotEmpty()) sb.append(actionNote).append('\n')
             sb.append("Continue achieving user goal: $goal")
         }
         if (planHint.isNotBlank()) {
