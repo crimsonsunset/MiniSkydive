@@ -56,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var asrModelField: EditText
     private lateinit var asrKeyField: EditText
     private lateinit var ttsEnabledCheck: CheckBox
+    private lateinit var liveModeCheck: CheckBox
+    private lateinit var liveKeyField: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -188,6 +190,17 @@ class MainActivity : AppCompatActivity() {
         assistantCard.addView(labeledInputRow("Name", assistantNameField))
         root.addView(assistantCard, cardParams())
 
+        val liveCard = sectionCard("Gemini Live mode")
+        liveModeCheck = CheckBox(this).apply {
+            text = "Stream voice and screen to Gemini 4 Live while you talk and while it acts"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        }
+        liveKeyField = inputBox("sk-or-...", secret = true)
+        liveCard.addView(liveModeCheck)
+        liveCard.addView(labeledInputRow("OpenRouter key", liveKeyField))
+        root.addView(liveCard, cardParams())
+
         // 2. Vision LLM Config Card
         val llmCard = sectionCard("Model")
         llmUrlField = inputBox("https://api.example.com/v1")
@@ -289,6 +302,8 @@ class MainActivity : AppCompatActivity() {
             remoteAsrBox.visibility = View.GONE
         }
         ttsEnabledCheck.isChecked = s.ttsEnabled
+        liveModeCheck.isChecked = s.liveModeEnabled
+        liveKeyField.setText(s.liveApiKey)
     }
 
     /** Reads the form. Settings without a field keep their saved value. */
@@ -302,6 +317,8 @@ class MainActivity : AppCompatActivity() {
         asrModel = AppPreferences.sanitizeAsciiField(asrModelField.text?.toString().orEmpty()),
         asrApiKey = AppPreferences.sanitizeAsciiField(asrKeyField.text?.toString().orEmpty()),
         ttsEnabled = ttsEnabledCheck.isChecked,
+        liveModeEnabled = liveModeCheck.isChecked,
+        liveApiKey = AppPreferences.sanitizeAsciiField(liveKeyField.text?.toString().orEmpty()),
     )
 
     private fun saveAndLaunchCompanion() {
