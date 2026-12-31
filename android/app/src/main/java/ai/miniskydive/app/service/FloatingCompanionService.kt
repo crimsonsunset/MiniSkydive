@@ -6,9 +6,12 @@ import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.OpenAICompatibleClient
+import ai.miniskydive.app.brain.PasswordGuard
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TranscriptHistory
 import ai.miniskydive.app.ui.InkOverlayView
+import ai.miniskydive.app.ui.LiveTranscriptOverlay
 import ai.miniskydive.app.ui.MainActivity
 import android.Manifest
 import android.app.Notification
@@ -41,6 +44,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -54,6 +58,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private lateinit var brain: SkydiveMobileBrain
     private lateinit var voiceController: VoiceInputController
     private var microphoneForeground = false
+
+    private lateinit var history: TranscriptHistory
+    private val passwordGuard = PasswordGuard(isPasswordFocused = PasswordFieldDetector::isPasswordFocused)
+
+    /** The saved request that new actions belong to, or null when it was not saved. */
+    @Volatile
+    private var historyEntry: TranscriptHistory.Entry? = null
+    private var liveTranscript: LiveTranscriptOverlay? = null
+    private var overlayHideCount = 0
 
     private var inkView: InkOverlayView? = null
     private var rootContainer: LinearLayout? = null
@@ -76,6 +89,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         prefs = AppPreferences(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
+        history = TranscriptHistory.get(this)
         initTtsEngine()
         brain = SkydiveMobileBrain(
             bridge = this,
@@ -90,6 +104,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             onSpeechStart = {
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
+                    passwordGuard.onSpeechStart()
+                    liveTranscript?.onSpeechStart()
                     stopTts()
                     brain.onVoiceSpeechDetected()
                 }
@@ -99,11 +115,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                     if (!isRunningService || !brain.isLiveListening()) return@post
                     if (isPartial) {
                         // Display only: the brain can act on partial text, which could run a half-heard command.
-                        showFloatingBubble("Hearing: $text", autoHideMs = 4500L)
+                        liveTranscript?.onPartial(text)
                         return@post
                     }
                     stopTts()
-                    showFloatingBubble("Heard: $text", autoHideMs = 4500L)
+                    liveTranscript?.onFinal(text)
+                    historyEntry = if (passwordGuard.maySaveSpeech()) history.begin(text) else null
                     brain.onUserUtterance(text)
                 }
             },
@@ -147,11 +164,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         MiniSkydiveAccessibilityService.overlayVisibilityHook = { visible ->
             mainHandler.post {
-                val vis = if (visible) View.VISIBLE else View.INVISIBLE
+                // Count, because a cancelled capture can ask to show again while the next one still needs them hidden.
+                overlayHideCount = (overlayHideCount + if (visible) -1 else 1).coerceAtLeast(0)
+                val vis = if (overlayHideCount == 0) View.VISIBLE else View.INVISIBLE
                 rootContainer?.visibility = vis
                 inkView?.visibility = vis
+                liveTranscript?.setWindowVisible(overlayHideCount == 0)
             }
         }
+        MiniSkydiveAccessibilityService.focusChangeHook = { passwordGuard.check() }
 
         isRunningService = true
         if (microphoneForeground) voiceController.prewarmAsync()
@@ -161,6 +182,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun shutdownAndExit() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.focusChangeHook = null
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
@@ -176,6 +198,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onDestroy() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.focusChangeHook = null
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
@@ -280,6 +303,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         )
         windowManager.addView(ink, inkLp)
         inkView = ink
+        liveTranscript = LiveTranscriptOverlay(this).also { it.install() }
 
         val container = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -454,6 +478,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 input.setText("")
                 closeInputDrawer()
                 stopTts()
+                historyEntry = if (passwordGuard.check()) null else history.begin(txt)
                 brain.onUserUtterance(txt, isPartial = false)
             }
         }
@@ -556,6 +581,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         rootContainer = null
+        liveTranscript?.remove()
+        liveTranscript = null
         inkView?.let {
             try {
                 windowManager.removeView(it)
@@ -584,16 +611,27 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
-        return svc.performCommand(cmd, snapshot) { px, py ->
-            inkView?.showTouchRipple(px, py)
+        val entry = historyEntry
+        val description = TranscriptHistory.describe(cmd, hideText = passwordGuard.check())
+        val isDone = try {
+            svc.performCommand(cmd, snapshot) { px, py ->
+                inkView?.showTouchRipple(px, py)
+            }
+        } catch (e: CancellationException) {
+            history.addAction(entry, "$description (interrupted)")
+            throw e
         }
+        history.addAction(entry, if (isDone) description else "Failed: $description")
+        return isDone
     }
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
+        history.addAction(historyEntry, TranscriptHistory.describe(cmd))
         inkView?.applyOverlayCommand(cmd, snapshot)
     }
 
     override fun onAssistantSay(text: String) {
+        history.addAction(historyEntry, "Said: $text")
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
             speakAssistantReply(text)

@@ -222,6 +222,12 @@ class MainActivity : AppCompatActivity() {
         ttsCard.addView(ttsEnabledCheck)
         root.addView(ttsCard, cardParams())
 
+        val historyCard = sectionCard("History")
+        historyCard.addView(primaryButton("Show what was heard and done", "#1E293B", "#475569") {
+            startActivity(Intent(this, HistoryActivity::class.java))
+        })
+        root.addView(historyCard, cardParams())
+
         // 4. Launch / Stop Buttons
         val launchBtn = primaryButton("Save and start", "#4F46E5", "#06B6D4") {
             saveAndLaunchCompanion()

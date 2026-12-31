@@ -20,6 +20,11 @@ class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("miniskydive_prefs", Context.MODE_PRIVATE)
 
+    /** Whether requests are saved to history. Takes effect right away, without "Save and start". */
+    var isHistoryEnabled: Boolean
+        get() = prefs.getBoolean("history_enabled", true)
+        set(value) = prefs.edit().putBoolean("history_enabled", value).apply()
+
     fun load(): AgentSettings = AgentSettings(
         llmBaseUrl = sanitizeAsciiField(prefs.getString("llm_base_url", "https://api.openai.com/v1") ?: "https://api.openai.com/v1"),
         llmModel = sanitizeAsciiField(prefs.getString("llm_model", "gpt-4o") ?: "gpt-4o"),
