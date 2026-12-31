@@ -268,6 +268,17 @@ class SkydiveMobileBrain(
                 // Model responded with plain prose instead of DSL command -> treat as direct spoken answer
                 val prose = rawOutput.trim()
                 memory.appendAssistant(prose.ifBlank { "noop" })
+                if (prose.contains("\"task_completed\"")) {
+                    // Some models answer a normal step with the SLOW_REFLECT JSON. Act on it, never read it aloud.
+                    val decision = OpenAICompatibleClient.parseReflectionJson(prose)
+                    if (decision.shouldContinue) {
+                        reflectionHint = decision.nextActionPlan
+                        totalSteps++
+                        continue
+                    }
+                    bridge.onAssistantSay(if (decision.taskCompleted) "Done: $goal" else decision.nextActionPlan.ifBlank { "I could not finish: $goal" })
+                    break
+                }
                 if (prose.isNotBlank()) {
                     bridge.onAssistantSay(prose.take(240))
                 }

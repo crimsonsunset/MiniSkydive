@@ -460,6 +460,44 @@ class SkydiveMobileBrainTest {
         assertFalse(prompts[3].contains("FAILED") || prompts[3].contains("did NOT change"))
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testReflectionJsonInAFastTurnIsNeverSpoken() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val spoken = mutableListOf<String>()
+        var turns = 0
+        val bridge = object : ExecutorBridge {
+            override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean = true
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) { spoken.add(text) }
+            override fun onStateChanged(state: BrainState, detail: String) {}
+        }
+        val transport = object : LlmTransport {
+            override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+                val isFirst = ++turns == 1
+                val out = "{\"task_completed\":${!isFirst},\"should_continue\":$isFirst,\"next_action_plan\":\"\"}"
+                onTokenChunk(out)
+                return out
+            }
+
+            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray) = ReflectionDecision(true, false, "")
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun cancelActiveCall() {}
+        }
+        SkydiveMobileBrain(
+            bridge = bridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            transport = transport,
+            scope = TestScope(dispatcher),
+            ioDispatcher = dispatcher,
+        ).onUserUtterance("Save the contact")
+        advanceUntilIdle()
+
+        assertEquals(2, turns)
+        assertEquals(listOf("Done: Save the contact"), spoken)
+    }
+
     @Test
     fun testVoiceFillerEnergyAndStopExitPhrases() {
         assertTrue(VoiceInputController.isVoiceFiller("嗯"))
