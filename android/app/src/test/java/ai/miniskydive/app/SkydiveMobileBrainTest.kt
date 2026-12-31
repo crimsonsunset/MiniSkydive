@@ -329,7 +329,7 @@ class SkydiveMobileBrainTest {
         brain.onUserUtterance("清除墨迹")
         assertTrue(overlays.contains("clear"))
         brain.onUserUtterance("停下")
-        assertTrue(spoken.last().contains("已停止"))
+        assertTrue(spoken.last().contains("Stopped"))
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

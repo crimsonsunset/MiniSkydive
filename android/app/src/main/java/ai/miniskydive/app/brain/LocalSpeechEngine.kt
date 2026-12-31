@@ -52,7 +52,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
             if (recognizerInstance == null) {
                 val sv = OfflineSenseVoiceModelConfig().apply {
                     model = "models/sensevoice/model.int8.onnx"
-                    language = ""
+                    language = "en"
                     useInverseTextNormalization = true
                 }
                 val modelCfg = OfflineModelConfig().apply {

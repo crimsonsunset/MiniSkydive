@@ -15,13 +15,18 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -72,39 +77,15 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        overlayVisibilityHook?.invoke(false)
-        val rawBitmap = try {
-            delay(28L)
-            withTimeoutOrNull(2500L) {
-                val deferred = CompletableDeferred<Bitmap?>()
-                takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    screenshotExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(result: ScreenshotResult) {
-                            val hwBuf = result.hardwareBuffer
-                            val bmp = try {
-                                val wrapped = Bitmap.wrapHardwareBuffer(hwBuf, result.colorSpace)
-                                wrapped?.copy(Bitmap.Config.ARGB_8888, false).also { wrapped?.recycle() }
-                            } catch (_: Exception) {
-                                null
-                            } finally {
-                                hwBuf.close()
-                            }
-                            deferred.complete(bmp)
-                        }
+    private data class Capture(val bitmap: Bitmap, val left: Int = 0, val top: Int = 0)
 
-                        override fun onFailure(errorCode: Int) {
-                            deferred.complete(null)
-                        }
-                    }
-                )
-                deferred.await()
-            }
-        } finally {
-            overlayVisibilityHook?.invoke(true)
-        } ?: return null
+    /**
+     * Capture what the model should see. On XR devices this is the active app window only: the default display there
+     * is the composited headset view, which can include the room and does not line up with touch coordinates.
+     */
+    suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
+        val capture = (if (isXrDevice) captureActiveWindow() else captureDisplay()) ?: return null
+        val rawBitmap = capture.bitmap
 
         return withContext(Dispatchers.Default) {
             val physW = rawBitmap.width
@@ -132,9 +113,74 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 physWidth = physW,
                 physHeight = physH,
                 seq = frameSeq.incrementAndGet(),
+                offsetX = capture.left,
+                offsetY = capture.top,
             )
         }
     }
+
+    private val isXrDevice: Boolean by lazy {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            packageManager.hasSystemFeature("android.software.xr.api.spatial")
+    }
+
+    /** Capture the whole default display with MiniSkydive's own overlay hidden. */
+    private suspend fun captureDisplay(): Capture? {
+        overlayVisibilityHook?.invoke(false)
+        return try {
+            delay(28L)
+            awaitScreenshot { takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, it) }?.let { Capture(it) }
+        } finally {
+            overlayVisibilityHook?.invoke(true)
+        }
+    }
+
+    /** Capture the focused app window, or a blank frame when no app is open so `open_app` still works. */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun captureActiveWindow(): Capture? {
+        val appWindows = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName != null }
+        val window = appWindows.firstOrNull { it.isActive } ?: appWindows.firstOrNull { it.isFocused } ?: appWindows.firstOrNull()
+        if (window == null) {
+            val (w, h) = currentPhysicalSize()
+            return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
+        }
+        val bounds = Rect().also { window.getBoundsInScreen(it) }
+        val capture: suspend () -> Bitmap? = {
+            awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }
+        }
+        // Android rejects captures of the same window less than 333 ms apart, so retry once after that.
+        val bitmap = capture() ?: run {
+            delay(350L)
+            capture()
+        }
+        return bitmap?.let { Capture(it, bounds.left, bounds.top) }
+    }
+
+    /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
+    private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
+        withTimeoutOrNull(2500L) {
+            val deferred = CompletableDeferred<Bitmap?>()
+            request(object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val hwBuf = result.hardwareBuffer
+                    val bmp = try {
+                        val wrapped = Bitmap.wrapHardwareBuffer(hwBuf, result.colorSpace)
+                        wrapped?.copy(Bitmap.Config.ARGB_8888, false).also { wrapped?.recycle() }
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        hwBuf.close()
+                    }
+                    deferred.complete(bmp)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    Log.w("MiniSkydive", "Screenshot failed: error $errorCode")
+                    deferred.complete(null)
+                }
+            })
+            deferred.await()
+        }
 
     suspend fun performCommand(
         cmd: ActionCommand,
@@ -146,15 +192,21 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         val physH = snap?.physHeight ?: curH
         val frameW = snap?.width ?: physW
         val frameH = snap?.height ?: physH
+        val offsetX = snap?.offsetX ?: 0
+        val offsetY = snap?.offsetY ?: 0
+        val toDisplay = { x: Float, y: Float ->
+            val (px, py) = CoordinateMapper.toPhysical(x, y, frameW, frameH, physW, physH)
+            px + offsetX to py + offsetY
+        }
 
         return when (cmd.verb) {
             "click", "move" -> {
-                val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
+                val (px, py) = toDisplay(cmd.x, cmd.y)
                 onTouchFeedback?.invoke(px, py)
                 dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = 55L)
             }
             "double_click" -> {
-                val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
+                val (px, py) = toDisplay(cmd.x, cmd.y)
                 onTouchFeedback?.invoke(px, py)
                 val p1 = Path().apply { moveTo(px, py) }
                 val p2 = Path().apply { moveTo(px, py) }
@@ -165,13 +217,13 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 awaitGesture(g)
             }
             "right_click" -> {
-                val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
+                val (px, py) = toDisplay(cmd.x, cmd.y)
                 onTouchFeedback?.invoke(px, py)
                 dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = 650L)
             }
             "drag" -> {
-                val (x1, y1) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
-                val (x2, y2) = CoordinateMapper.toPhysical(cmd.x2, cmd.y2, frameW, frameH, physW, physH)
+                val (x1, y1) = toDisplay(cmd.x, cmd.y)
+                val (x2, y2) = toDisplay(cmd.x2, cmd.y2)
                 onTouchFeedback?.invoke(x1, y1)
                 val path = Path().apply {
                     moveTo(x1, y1)
@@ -186,13 +238,14 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                     moveTo(vec.startX, vec.startY)
                     lineTo(vec.endX, vec.endY)
                 }
+                path.offset(offsetX.toFloat(), offsetY.toFloat())
                 dispatchSinglePath(path, durationMs = vec.durationMs)
             }
             "stroke", "circle", "ellipse" -> {
                 if (cmd.points.size < 2) return false
                 val path = Path()
                 cmd.points.forEachIndexed { idx, (fx, fy) ->
-                    val (px, py) = CoordinateMapper.toPhysical(fx, fy, frameW, frameH, physW, physH)
+                    val (px, py) = toDisplay(fx, fy)
                     if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
                 dispatchSinglePath(path, durationMs = (cmd.points.size * 18L).coerceIn(180L, 1200L))
