@@ -11,6 +11,19 @@ MiniSkydive supports two ways to control an Android phone with real-time voice, 
    - **Microphone** (built-in offline `SenseVoice-Small int8` + `Silero VAD` are pre-bundled inside the APK — **zero ASR key or model download required**).
 3. Paste your OpenAI-compatible **Vision LLM** Base URL, Model ID, and API Key (one-tap **Paste** button next to every field), then tap **Save & Launch Floating Capsule**.
 
+### Build and install from source (phone, XR glasses or emulator)
+
+```bash
+android/install_app.sh <adb-serial>              # build, test, install, grant permissions, turn on the service, start
+android/install_app.sh <adb-serial> --no-build   # reuse dist/MiniSkydive-Android.apk
+```
+
+- Get the serial from `adb devices`. The screen must be on and unlocked, because Android only allows microphone use when the app starts on screen.
+- Builds from every worktree are signed with one key, `~/.config/miniskydive/miniskydive-release.jks`, so updates install without an uninstall. Back it up. It is created from the first build if it is missing.
+- To set the model at the same time, put `MINISKYDIVE_LLM_BASE_URL`, `MINISKYDIVE_LLM_MODEL` and `MINISKYDIVE_LLM_API_KEY` in `~/.config/miniskydive/env` (`chmod 600`). The key is sent over stdin and is never printed. Without that file, the settings on the device stay as they are.
+- Send a typed command from the computer: `printf 'Open Settings' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/command`
+- Read the steps and timing of the last command: `adb -s <serial> shell content read --uri content://ai.miniskydive.app.adb/trace`
+
 ---
 
 ## Option 2 · Control from Desktop via USB or Wireless ADB

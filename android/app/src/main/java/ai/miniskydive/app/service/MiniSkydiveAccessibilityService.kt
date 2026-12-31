@@ -84,7 +84,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
      * is the composited headset view, which can include the room and does not line up with touch coordinates.
      */
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        val capture = (if (isXrDevice) captureActiveWindow() else captureDisplay()) ?: return null
+        val capture = (if (usesWindowCapture()) captureActiveWindow() else captureDisplay()) ?: return null
         val rawBitmap = capture.bitmap
 
         return withContext(Dispatchers.Default) {
@@ -123,6 +123,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             packageManager.hasSystemFeature("android.software.xr.api.spatial")
     }
+
+    private fun usesWindowCapture(): Boolean =
+        isXrDevice || (forceWindowCapture && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 
     /** Capture the whole default display with MiniSkydive's own overlay hidden. */
     private suspend fun captureDisplay(): Capture? {
@@ -188,16 +191,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         onTouchFeedback: ((Float, Float) -> Unit)? = null,
     ): Boolean {
         val (curW, curH) = currentPhysicalSize()
-        val physW = snap?.physWidth ?: curW
-        val physH = snap?.physHeight ?: curH
-        val frameW = snap?.width ?: physW
-        val frameH = snap?.height ?: physH
-        val offsetX = snap?.offsetX ?: 0
-        val offsetY = snap?.offsetY ?: 0
-        val toDisplay = { x: Float, y: Float ->
-            val (px, py) = CoordinateMapper.toPhysical(x, y, frameW, frameH, physW, physH)
-            px + offsetX to py + offsetY
-        }
+        val frame = snap ?: ScreenSnapshot(ByteArray(0), curW, curH, curW, curH, seq = 0)
+        val toDisplay = { x: Float, y: Float -> CoordinateMapper.toDisplay(x, y, frame) }
 
         return when (cmd.verb) {
             "click", "move" -> {
@@ -232,13 +227,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 dispatchSinglePath(path, durationMs = 280L)
             }
             "scroll" -> {
-                val (ax, ay) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
-                val vec = CoordinateMapper.computeNaturalScrollSwipe(ax, ay, cmd.dx, cmd.dy, physW, physH)
+                val vec = CoordinateMapper.scrollSwipeOnDisplay(cmd.x, cmd.y, cmd.dx, cmd.dy, frame)
                 val path = Path().apply {
                     moveTo(vec.startX, vec.startY)
                     lineTo(vec.endX, vec.endY)
                 }
-                path.offset(offsetX.toFloat(), offsetY.toFloat())
                 dispatchSinglePath(path, durationMs = vec.durationMs)
             }
             "stroke", "circle", "ellipse" -> {
@@ -397,6 +390,10 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var activeInstance: MiniSkydiveAccessibilityService? = null
+
+        /** Test switch: capture only the active window on devices that are not XR. */
+        @Volatile
+        var forceWindowCapture = false
 
         @Volatile
         var overlayVisibilityHook: ((Boolean) -> Unit)? = null

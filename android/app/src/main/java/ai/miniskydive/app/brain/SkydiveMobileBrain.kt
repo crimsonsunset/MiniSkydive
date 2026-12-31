@@ -32,6 +32,8 @@ interface ExecutorBridge {
     fun onStateChanged(state: BrainState, detail: String)
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
+    fun onTaskStarted(goal: String) {}
+    fun onTaskFinished() {}
 }
 
 class SkydiveMobileBrain(
@@ -155,6 +157,7 @@ class SkydiveMobileBrain(
         val myGen = runGeneration.incrementAndGet()
         val job = scope.launch {
             try {
+                bridge.onTaskStarted(goal)
                 runClosedLoop(goal, myGen)
             } catch (_: CancellationException) {
                 // Clean immediate barge-in exit
@@ -169,6 +172,7 @@ class SkydiveMobileBrain(
                     "Error"
                 )
             } finally {
+                if (runGeneration.get() == myGen) bridge.onTaskFinished()
                 if (activeJob === coroutineContext[Job]) {
                     earlyLaunchedIntent = null
                 }
