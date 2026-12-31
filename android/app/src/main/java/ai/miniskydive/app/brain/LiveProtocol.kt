@@ -88,8 +88,8 @@ object LiveProtocol {
     private const val ACT_DESCRIPTION =
         "Run one action on the screen. `command` is exactly one line in one of these forms: " +
             "`click X Y`, `double_click X Y`, `long_press X Y`, `drag X1 Y1 X2 Y2`, " +
-            "`scroll X Y DX DY` (DX and DY are -10..10. `scroll 500 500 0 -8` moves DOWN to lower content, `scroll 500 500 0 8` moves back UP. X Y must be inside the list to move), " +
-            "`type \"text\"` (into the focused field), `press back`, `press home`, `press enter`, " +
+            "`scroll_down X Y` (shows lower content), `scroll_up X Y`, `scroll_left X Y`, `scroll_right X Y` (X Y must be inside the list to move), " +
+            "`type \"text\"` (replaces the text of the focused field, so tap the right field first), `press back`, `press home`, `press enter`, " +
             "`open_app \"App name\"`, `open_url \"https://...\"`, `wait 500`, " +
             "`done` (the request is complete), `done \"short answer\"`."
 
@@ -100,6 +100,13 @@ object LiveProtocol {
     private const val REMAINING_DESCRIPTION =
         "What the user asked for that will still not be done after this action, for example: tap X on the next screen. " +
             "Empty string if this action finishes the request."
+
+    private val SCROLL_DISTANCES = mapOf(
+        "scroll_down" to "0 -8",
+        "scroll_up" to "0 8",
+        "scroll_left" to "8 0",
+        "scroll_right" to "-8 0",
+    )
 
     private val NOTHING_REMAINING = setOf("", "none", "nothing", "done")
 
@@ -158,9 +165,17 @@ object LiveProtocol {
             "of the request is complete."
     }
 
-    /** Parse one action line. Gemini often writes coordinates as `click 631, 91`. */
-    fun parseCommand(command: String): ActionCommand? =
-        ActionParser.parseLine(if ('"' in command) command else command.replace(',', ' '))
+    /**
+     * Parse one action line. Gemini often writes coordinates as `click 631, 91`, and it mixes up the sign of a scroll
+     * distance, so live mode names the direction instead.
+     */
+    fun parseCommand(command: String): ActionCommand? {
+        val line = if ('"' in command) command else command.replace(',', ' ')
+        val words = line.trim().split(Regex("\\s+"))
+        val distance = SCROLL_DISTANCES[words.first().lowercase()] ?: return ActionParser.parseLine(line)
+        if (words.size < 3) return null
+        return ActionParser.parseLine("scroll ${words[1]} ${words[2]} $distance")
+    }
 
     /** True when the model says nothing is left to do after this action. */
     fun isLastAction(remaining: String): Boolean = remaining.trim().trimEnd('.').lowercase() in NOTHING_REMAINING
