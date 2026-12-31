@@ -69,6 +69,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private var overlayHideCount = 0
 
     private var inkView: InkOverlayView? = null
+
+    /** Root of the see-through window that holds [inkView] and the live transcript. */
+    private var inkLayer: View? = null
     private var rootContainer: LinearLayout? = null
     private var rootParams: WindowManager.LayoutParams? = null
     private var bubbleCard: TextView? = null
@@ -166,10 +169,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             mainHandler.post {
                 // Count, because a cancelled capture can ask to show again while the next one still needs them hidden.
                 overlayHideCount = (overlayHideCount + if (visible) -1 else 1).coerceAtLeast(0)
-                val vis = if (overlayHideCount == 0) View.VISIBLE else View.INVISIBLE
-                rootContainer?.visibility = vis
-                inkView?.visibility = vis
-                liveTranscript?.setWindowVisible(overlayHideCount == 0)
+                // Alpha, not visibility: hiding a window goes through the window manager and can miss the screenshot.
+                val alpha = if (overlayHideCount == 0) 1f else 0f
+                rootContainer?.alpha = alpha
+                inkLayer?.alpha = alpha
             }
         }
         MiniSkydiveAccessibilityService.focusChangeHook = { passwordGuard.check() }
@@ -301,9 +304,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        windowManager.addView(ink, inkLp)
+        val transcript = LiveTranscriptOverlay(this)
+        val layer = transcript.wrap(ink)
+        windowManager.addView(layer, inkLp)
         inkView = ink
-        liveTranscript = LiveTranscriptOverlay(this).also { it.install() }
+        inkLayer = layer
+        liveTranscript = transcript
 
         val container = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -581,14 +587,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         rootContainer = null
-        liveTranscript?.remove()
+        liveTranscript?.release()
         liveTranscript = null
-        inkView?.let {
+        inkLayer?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {
             }
         }
+        inkLayer = null
         inkView = null
     }
 

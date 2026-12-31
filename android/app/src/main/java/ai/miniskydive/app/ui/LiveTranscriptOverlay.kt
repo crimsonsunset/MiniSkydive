@@ -3,7 +3,6 @@ package ai.miniskydive.app.ui
 import ai.miniskydive.app.brain.LiveTranscript
 import android.content.Context
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -13,7 +12,6 @@ import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,7 +21,6 @@ import android.widget.TextView
  * every touch goes through to the app below. Use from the main thread.
  */
 class LiveTranscriptOverlay(private val context: Context) {
-    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
     private val transcript = LiveTranscript()
     private val maxPanelHeight = context.resources.displayMetrics.heightPixels / 2
@@ -57,38 +54,24 @@ class LiveTranscriptOverlay(private val context: Context) {
         addView(textView)
     }
 
-    /** Window root. Hidden on its own during screenshots, so new words cannot make the panel reappear in one. */
-    private val root = FrameLayout(context).apply { addView(panel) }
-
-    /** Add the panel's window. Needs the "display over other apps" permission. */
-    fun install() {
-        val screenWidth = context.resources.displayMetrics.widthPixels
-        val params = WindowManager.LayoutParams(
-            minOf(dp(640), screenWidth - dp(24)),
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(28)
-            title = "MiniSkydive live transcript"
-        }
-        windowManager.addView(root, params)
+    /**
+     * Put the panel on top of [ink] in one view, for a single window. Android drops taps that pass through two
+     * see-through windows of the same app, because their opacities add up.
+     */
+    fun wrap(ink: View): View = FrameLayout(context).apply {
+        addView(ink)
+        val width = minOf(dp(640), context.resources.displayMetrics.widthPixels - dp(24))
+        val params = FrameLayout.LayoutParams(
+            width,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        )
+        params.topMargin = dp(28)
+        addView(panel, params)
     }
 
-    /** Remove the window and forget the text. */
-    fun remove() {
-        handler.removeCallbacks(hide)
-        if (root.isAttachedToWindow) windowManager.removeViewImmediate(root)
-    }
-
-    /** Hide or show the whole window, for screenshots. */
-    fun setWindowVisible(visible: Boolean) {
-        root.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-    }
+    /** Stop the hide timer. The window belongs to the caller. */
+    fun release() = handler.removeCallbacks(hide)
 
     fun onSpeechStart() {
         transcript.onSpeechStart()
