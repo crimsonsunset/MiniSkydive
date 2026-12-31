@@ -198,8 +198,8 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
         }
-        asrUrlField = inputBox("https://api.example.com/v1/audio/transcriptions")
-        asrModelField = inputBox("Speech model name")
+        asrUrlField = inputBox("https://api.example.com/v1/realtime for live words")
+        asrModelField = inputBox("Speech model name, e.g. gpt-live-transcribe")
         asrKeyField = inputBox("Speech API key (blank uses the model key)", secret = true)
         remoteAsrBox.addView(labeledInputRow("ASR URL", asrUrlField))
         remoteAsrBox.addView(labeledInputRow("ASR Model", asrModelField))
