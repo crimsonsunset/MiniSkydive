@@ -158,7 +158,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             context = this,
             isReplyPlaying = { ttsSpeaking.get() },
             onSpeechStart = { preRoll ->
-                mainHandler.post { stopTts() }
+                mainHandler.post {
+                    stopTts()
+                    if (brain.isRunning()) brain.interrupt("live_speech", silent = true)
+                }
                 liveSession.onSpeechStart(preRoll)
             },
             onSpeechAudio = { pcm -> liveSession.onSpeechAudio(pcm) },
@@ -173,14 +176,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         brain.interrupt(reason, silent)
     }
 
-    /** Send a typed command to the selected mode. */
+    /** Typed commands always use the screenshot model, because Gemini Live only links the screen to speech. */
     private fun submitTypedCommand(text: String) {
-        if (isLiveMode) {
-            liveSession.start()
-            liveSession.submitText(text)
-        } else {
-            brain.onUserUtterance(text, isPartial = false)
-        }
+        liveSession.stop()
+        brain.onUserUtterance(text, isPartial = false)
     }
 
     /** Switch between screenshot mode and live mode after the setting changed. */

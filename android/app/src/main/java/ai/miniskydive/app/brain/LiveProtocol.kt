@@ -17,7 +17,6 @@ interface LiveSocket {
 }
 
 interface LiveSocketListener {
-    fun onOpen()
     fun onMessage(message: JSONObject)
 
     /** Called once when the connection ends for any reason, including a refused connection. */
@@ -38,8 +37,6 @@ class OpenRouterLiveConnector(
     override fun open(apiKey: String, listener: LiveSocketListener): LiveSocket {
         val request = Request.Builder().url(URL).header("Authorization", "Bearer $apiKey").build()
         val webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) = listener.onOpen()
-
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val message = try {
                     JSONObject(text)
@@ -83,8 +80,7 @@ object LiveProtocol {
             "Carry out each request by calling the act tool, one action per call. " +
             "Coordinates are 0..1000 normalized: X is horizontal (0=left, 1000=right), Y is vertical (0=top, 1000=bottom). " +
             "Aim at the center of the target. " +
-            "A new frame is sent after every action. Look at it before you decide: if the request is complete, call act " +
-            "with `done`. Fill in `remaining` honestly: a plain tap, scroll or drag leaves nothing. " +
+            "Look at the newest frame before you decide. Fill in `remaining` honestly: a plain tap, scroll or drag leaves nothing. " +
             "If the thing the user named is not visible yet, open the screen that leads to it and say in `remaining` " +
             "what to tap there. Do only what was asked, and never repeat an action that already worked. " +
             "Do not speak. To answer a question or explain why you cannot do something, use `done \"one short sentence\"`."
@@ -107,8 +103,14 @@ object LiveProtocol {
 
     private val NOTHING_REMAINING = setOf("", "none", "nothing", "done")
 
-    /** First message of every connection. Gemini Live accepts settings only once. */
-    fun sessionUpdate(): JSONObject {
+    /** First message of every connection. Gemini Live accepts settings only once, so progress goes in here too. */
+    fun sessionUpdate(actionsSoFar: List<String>): JSONObject {
+        val progress = if (actionsSoFar.isEmpty()) {
+            ""
+        } else {
+            " The user's request is already in progress. Actions already done, in order: ${actionsSoFar.joinToString(", ")}. " +
+                "The frame shows the screen after them. Do only the next step, or call act with `done` if the request is complete."
+        }
         val parameters = JSONObject()
             .put("type", "object")
             .put(
@@ -130,7 +132,7 @@ object LiveProtocol {
             .put("turn_detection", JSONObject.NULL)
         val session = JSONObject()
             .put("type", "realtime")
-            .put("instructions", INSTRUCTIONS)
+            .put("instructions", INSTRUCTIONS + progress)
             .put("tools", JSONArray().put(actTool))
             .put("tool_choice", "auto")
             .put("audio", JSONObject().put("input", input))
@@ -143,22 +145,6 @@ object LiveProtocol {
 
     /** Ends the spoken turn. Gemini Live starts answering without a separate `response.create`. */
     fun commitAudio(): JSONObject = event("input_audio_buffer.commit")
-
-    fun userText(text: String): JSONObject {
-        val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", text))
-        return event("conversation.item.create")
-            .put("item", JSONObject().put("type", "message").put("role", "user").put("content", content))
-    }
-
-    fun createResponse(): JSONObject = event("response.create")
-
-    fun actionResult(callId: String, isDone: Boolean, note: String): JSONObject {
-        val output = JSONObject().put("ok", isDone).put("note", note)
-        return event("conversation.item.create").put(
-            "item",
-            JSONObject().put("type", "function_call_output").put("call_id", callId).put("output", output.toString()),
-        )
-    }
 
     /** True when the model says nothing is left to do after this action. */
     fun isLastAction(remaining: String): Boolean = remaining.trim().trimEnd('.').lowercase() in NOTHING_REMAINING

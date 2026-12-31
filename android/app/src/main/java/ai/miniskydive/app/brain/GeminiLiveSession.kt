@@ -1,5 +1,6 @@
 package ai.miniskydive.app.brain
 
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -10,12 +11,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 /**
- * Runs spoken or typed requests through one Gemini 4 Live session that hears the user and sees the screen.
+ * Runs spoken requests through Gemini 4 Live, which hears the user and sees the screen in one connection.
  *
- * The connection stays open between requests so the next one starts fast, but audio and screen frames are only sent
- * from the start of speech until the request is finished. All state is confined to [scope]'s single thread.
+ * Every step gets its own connection. Gemini Live ties the screen to the first spoken turn, so a later step in the same
+ * connection aims at the old screen. Follow-up steps replay the request audio with the new screen and the actions so far.
+ * A spare connection is kept open to hide the connect time. Nothing is sent on it until it is used.
+ * All state is confined to [scope]'s single thread.
  */
 class GeminiLiveSession(
     private val bridge: ExecutorBridge,
@@ -27,105 +31,79 @@ class GeminiLiveSession(
 ) {
     private var isEnabled = false
     private var socket: LiveSocket? = null
-    private var contextTokens = 0
+    private var spare: LiveSocket? = null
+    private var lastUsedAt = 0L
 
     @Volatile
     private var isStreaming = false
     private var isSpeaking = false
-
-    /** False from the start of speech until the server confirms its end, so late calls from an old request are dropped. */
-    private var acceptsCalls = false
+    private var lastFrame: ScreenSnapshot? = null
     private var frameLoop: Job? = null
     private var firstFrame: Job? = null
-    private var lastFrame: ScreenSnapshot? = null
     private var commitJob: Job? = null
     private var actionJob: Job? = null
     private var watchdog: Job? = null
-    private var pendingCalls = 0
-    private var steps = 0
+
+    /** The current request: what the user said and which actions already ran for it. */
+    private val requestAudio = ByteArrayOutputStream()
+    private val actionsSoFar = mutableListOf<String>()
+    private var hasCallThisStep = false
     private var lastTap = ""
     private var sameTapCount = 0
     private val reply = StringBuilder()
 
-    /** True while audio or the screen is being sent, which is also while a request is running. */
+    /** True while a request is running, which is the only time audio or the screen is sent. */
     fun isRunning(): Boolean = isStreaming
 
+    /** Turn live mode on and open a connection ahead of the first request. */
     fun start() = post {
         isEnabled = true
-        connectIfNeeded()
+        lastUsedAt = SystemClock.elapsedRealtime()
+        if (settingsProvider().liveApiKey.isBlank()) bridge.onAssistantSay(MISSING_KEY) else openSpare()
     }
 
-    /** End the current request, close the connection and leave live mode. */
+    /** End the current request, close every connection and leave live mode. */
     fun disable() = post {
         isEnabled = false
         endRequest()
-        closeSocket()
+        closeSpare()
     }
 
-    /** Stop now. Closing the connection is the only way to make Gemini Live drop an answer in progress. */
+    /** End the current request now. Closing its connection also drops any answer in progress. */
     fun stop() = post {
         if (!isStreaming) return@post
         log("stopped by user")
         endRequest()
-        closeSocket()
-        connectIfNeeded()
     }
 
+    /** Release everything. The session cannot be used again. */
     fun shutdown() {
-        socket?.close()
-        socket = null
         scope.cancel()
+        isStreaming = false
+        socket?.close()
+        spare?.close()
+        socket = null
+        spare = null
     }
 
+    /** Start a new request, replacing any running one. [preRoll] is the audio from just before speech was detected. */
     fun onSpeechStart(preRoll: ByteArray) = post {
-        if (!isEnabled || !beginRequest()) return@post
-        isSpeaking = true
+        if (!isEnabled) return@post
+        endRequest()
+        if (settingsProvider().liveApiKey.isBlank()) {
+            bridge.onAssistantSay(MISSING_KEY)
+            return@post
+        }
         log("speech start")
-        socket?.send(LiveProtocol.audio(preRoll))
-    }
-
-    fun onSpeechAudio(pcm16le: ByteArray) = post {
-        if (isSpeaking) socket?.send(LiveProtocol.audio(pcm16le))
-    }
-
-    fun onSpeechEnd() = post {
-        if (!isSpeaking) return@post
-        isSpeaking = false
-        log("speech end")
-        commitJob = scope.launch {
-            firstFrame?.join()
-            socket?.send(LiveProtocol.commitAudio())
-            restartWatchdog()
-        }
-    }
-
-    fun submitText(text: String) = post {
-        // Typed text has no end-of-speech event to separate it from a running answer, so drop that answer first.
-        if (isStreaming) closeSocket()
-        if (!isEnabled || !beginRequest()) return@post
-        commitJob = scope.launch {
-            firstFrame?.join()
-            acceptsCalls = true
-            socket?.send(LiveProtocol.userText(text))
-            socket?.send(LiveProtocol.createResponse())
-            restartWatchdog()
-        }
-    }
-
-    // MARK: - Request lifecycle
-
-    /** Replace any running request with a new one and start sending the screen. Returns false without a connection. */
-    private fun beginRequest(): Boolean {
-        cancelRequestJobs()
-        connectIfNeeded()
-        if (socket == null) return false
-        acceptsCalls = false
-        pendingCalls = 0
-        steps = 0
+        isSpeaking = true
+        lastFrame = null
+        requestAudio.reset()
+        actionsSoFar.clear()
         lastTap = ""
         sameTapCount = 0
-        reply.clear()
         setStreaming(true)
+        startStep()
+        sendSpeech(preRoll)
         val first = scope.launch { sendFrame() }
         firstFrame = first
         frameLoop = scope.launch {
@@ -135,70 +113,101 @@ class GeminiLiveSession(
                 sendFrame()
             }
         }
-        return true
+    }
+
+    /** Stream one chunk of speech. */
+    fun onSpeechAudio(pcm16le: ByteArray) = post {
+        if (isSpeaking) sendSpeech(pcm16le)
+    }
+
+    /** Ask Gemini to answer what was said. */
+    fun onSpeechEnd() = post {
+        if (!isSpeaking) return@post
+        isSpeaking = false
+        log("speech end")
+        frameLoop?.cancel()
+        commitJob = scope.launch {
+            firstFrame?.join()
+            socket?.send(LiveProtocol.commitAudio())
+            restartWatchdog()
+        }
+    }
+
+    // MARK: - Request lifecycle
+
+    /** Move to an unused connection and tell it what was already done for this request. */
+    private fun startStep() {
+        socket?.close()
+        socket = spare ?: connect()
+        spare = null
+        hasCallThisStep = false
+        reply.clear()
+        lastUsedAt = SystemClock.elapsedRealtime()
+        socket?.send(LiveProtocol.sessionUpdate(actionsSoFar))
+        openSpare()
+    }
+
+    /** Ask for the next action with the current screen and a replay of the request. */
+    private suspend fun continueRequest() {
+        startStep()
+        if (!sendFrame()) return
+        val audio = requestAudio.toByteArray()
+        for (start in audio.indices step AUDIO_CHUNK_BYTES) {
+            socket?.send(LiveProtocol.audio(audio.copyOfRange(start, minOf(start + AUDIO_CHUNK_BYTES, audio.size))))
+        }
+        socket?.send(LiveProtocol.commitAudio())
+        restartWatchdog()
     }
 
     private fun endRequest() {
-        cancelRequestJobs()
-        isSpeaking = false
-        acceptsCalls = false
-        reply.clear()
-        setStreaming(false)
-    }
-
-    private fun cancelRequestJobs() {
         listOf(frameLoop, firstFrame, commitJob, actionJob, watchdog).forEach { it?.cancel() }
-        actionJob = null
+        isSpeaking = false
+        socket?.close()
+        socket = null
+        reply.clear()
+        requestAudio.reset()
+        setStreaming(false)
     }
 
     private fun finishRequest() {
         val spoken = reply.toString().trim()
-        log("request done steps=$steps contextTokens=$contextTokens")
+        log("request done steps=${actionsSoFar.size}")
         endRequest()
         if (spoken.isNotEmpty()) bridge.onAssistantSay(spoken)
-        // Every answer is billed for the whole session so far, so start fresh before that gets expensive.
-        if (contextTokens > MAX_CONTEXT_TOKENS) {
-            closeSocket()
-            connectIfNeeded()
-        }
     }
 
     private fun failRequest(message: String) {
         log("request failed: $message")
         endRequest()
-        closeSocket()
         bridge.onAssistantSay(message)
-        connectIfNeeded()
     }
 
     private fun restartWatchdog() {
         watchdog?.cancel()
-        if (!isStreaming || isSpeaking) return
         watchdog = scope.launch {
-            // Gemini sometimes goes quiet after its last action instead of calling done.
-            if (steps > 0 && pendingCalls == 0) {
-                delay(QUIET_AFTER_ACTION_MS)
-                log("no done after the last action")
-                finishRequest()
-            } else {
-                delay(ANSWER_TIMEOUT_MS)
-                failRequest("Gemini Live did not answer. Stopped")
-            }
+            delay(ANSWER_TIMEOUT_MS)
+            failRequest("Gemini Live did not answer. Stopped")
         }
     }
 
-    private suspend fun sendFrame() {
+    private fun sendSpeech(pcm16le: ByteArray) {
+        requestAudio.write(pcm16le)
+        socket?.send(LiveProtocol.audio(pcm16le))
+    }
+
+    /** Send the current screen. Without any screen to act on, the request ends and this returns false. */
+    private suspend fun sendFrame(): Boolean {
         val frame = bridge.captureScreen()
         if (frame == null) {
-            // The frame loop retries, so only a missing first frame ends the request.
-            if (lastFrame == null) {
-                scope.launch { failRequest("I can't see the screen. Turn on the MiniSkydive accessibility service first") }
+            // While speaking the frame loop retries, so only a missing first or follow-up frame matters.
+            if (lastFrame == null || !isSpeaking) {
+                failRequest("I can't see the screen. Turn on the MiniSkydive accessibility service first")
             }
-            return
+            return false
         }
-        if (!isStreaming) return
         lastFrame = frame
         socket?.send(LiveProtocol.videoFrame(frame.jpegBytes))
+        return true
     }
 
     private fun setStreaming(streaming: Boolean) {
@@ -210,72 +219,56 @@ class GeminiLiveSession(
 
     // MARK: - Connection
 
-    private fun connectIfNeeded() {
-        if (!isEnabled || socket != null) return
-        val apiKey = settingsProvider().liveApiKey
-        if (apiKey.isBlank()) {
-            bridge.onAssistantSay("Add an OpenRouter key for live mode in MiniSkydive first")
-            return
-        }
-        contextTokens = 0
-        lastFrame = null
-        var opened: LiveSocket? = null
-        var hasOpened = false
-        val listener = object : LiveSocketListener {
-            override fun onOpen() = post {
-                hasOpened = true
-                log("connected")
-            }
+    private fun openSpare() {
+        if (isEnabled && spare == null) spare = connect()
+    }
 
+    private fun closeSpare() {
+        spare?.close()
+        spare = null
+    }
+
+    private fun connect(): LiveSocket {
+        var opened: LiveSocket? = null
+        val listener = object : LiveSocketListener {
             override fun onMessage(message: JSONObject) = post {
                 if (socket === opened) onServerEvent(message)
             }
 
             override fun onClosed(reason: String) = post {
-                if (socket === opened) onConnectionLost(reason, hasOpened)
+                if (spare === opened) onSpareClosed(reason) else if (socket === opened) onConnectionLost(reason)
             }
         }
-        opened = connector.open(apiKey, listener)
-        socket = opened
-        opened.send(LiveProtocol.sessionUpdate())
+        return connector.open(settingsProvider().liveApiKey, listener).also { opened = it }
     }
 
-    private fun closeSocket() {
-        val closing = socket
-        socket = null
-        closing?.close()
+    /** The server drops unused connections in under a minute. Replace them only while the user is active. */
+    private fun onSpareClosed(reason: String) {
+        spare = null
+        val isRecentlyUsed = SystemClock.elapsedRealtime() - lastUsedAt < KEEP_WARM_MS
+        if (reason == "idle_timeout" && isRecentlyUsed) openSpare()
     }
 
     /** End the current action when the connection drops. The next request opens a new connection. */
-    private fun onConnectionLost(reason: String, hadOpened: Boolean) {
-        log("connection closed: $reason")
-        socket = null
-        val wasRunning = isStreaming
-        endRequest()
-        if (!hadOpened) {
-            bridge.onAssistantSay("Could not connect to Gemini Live: ${reason.take(120)}")
-        } else if (wasRunning) {
-            bridge.onAssistantSay("Live connection lost. Stopped")
-        }
+    private fun onConnectionLost(reason: String) {
+        failRequest("Live connection lost: ${reason.take(120)}. Stopped")
     }
 
     // MARK: - Server events
 
     private fun onServerEvent(event: JSONObject) {
-        if (isStreaming && !isSpeaking) restartWatchdog()
         when (event.optString("type")) {
-            "input_audio_buffer.speech_stopped" -> acceptsCalls = isStreaming && !isSpeaking
             "conversation.item.input_audio_transcription.completed" -> onTranscript(event.optString("transcript").trim())
             "response.function_call_arguments.done" -> onActionCall(event)
-            "response.output_audio_transcript.delta" -> if (acceptsCalls) reply.append(event.optString("delta"))
-            "response.done" -> onResponseDone(event.optJSONObject("response") ?: JSONObject())
-            "openrouter.session.cost" -> log("session cost ${event.optDouble("cost_dollars")}")
+            "response.output_audio_transcript.delta" -> reply.append(event.optString("delta"))
+            "response.done" -> if (!hasCallThisStep) finishRequest()
             "error" -> log("server error: ${event.optJSONObject("error")?.optString("message")}")
         }
     }
 
     private fun onTranscript(text: String) {
-        if (text.isEmpty() || !acceptsCalls) return
+        // Follow-up steps replay the same audio, so only the first transcript is new.
+        if (text.isEmpty() || actionsSoFar.isNotEmpty()) return
         if (ActionParser.matchInstantExit(text)) {
             endRequest()
             bridge.onExitRequested()
@@ -289,59 +282,51 @@ class GeminiLiveSession(
     }
 
     private fun onActionCall(event: JSONObject) {
-        if (!acceptsCalls) return
+        // Further calls in the same answer were chosen before the screen changed.
+        if (hasCallThisStep) return
+        hasCallThisStep = true
+        watchdog?.cancel()
         val arguments = try {
             JSONObject(event.optString("arguments"))
         } catch (_: Exception) {
             JSONObject()
         }
-        val callId = event.optString("call_id")
-        val previous = actionJob
-        pendingCalls++
-        actionJob = scope.launch {
-            previous?.join()
-            runAction(callId, arguments.optString("command"), LiveProtocol.isLastAction(arguments.optString("remaining")))
-            pendingCalls--
-            restartWatchdog()
-        }
+        val isLast = LiveProtocol.isLastAction(arguments.optString("remaining"))
+        actionJob = scope.launch { runAction(arguments.optString("command"), isLast) }
     }
 
-    private suspend fun runAction(callId: String, command: String, isLast: Boolean) {
+    private suspend fun runAction(command: String, isLast: Boolean) {
         val frame = lastFrame ?: return
         val cmd = ActionParser.parseLine(command)
-        if (cmd == null) {
-            socket?.send(LiveProtocol.actionResult(callId, false, "Unknown command. Use one of the listed forms."))
-            return
-        }
-        if (cmd.verb == "done") {
-            // Never answer this call: Gemini Live treats a result as a reason to keep acting.
+        if (cmd?.verb == "done") {
             reply.clear()
             reply.append(cmd.text)
             finishRequest()
             return
         }
-        steps++
-        if (steps > settingsProvider().maxSteps || isRepeatedTap(cmd)) {
-            scope.launch { failRequest("I got stuck on that one. Stopped") }
+        if (actionsSoFar.size >= settingsProvider().maxSteps || (cmd != null && isRepeatedTap(cmd))) {
+            failRequest("I got stuck on that one. Stopped")
             return
         }
-        log("action ${cmd.verb}")
-        if (cmd.verb == "wait") delay(cmd.ms.toLong())
-        val isDone = cmd.verb == "wait" || bridge.executeAction(LiveProtocol.toFramePixels(cmd, frame), frame)
-        log("action ${cmd.verb} finished ok=$isDone")
+        val isDone = when (cmd?.verb) {
+            null -> false
+            "wait" -> {
+                delay(cmd.ms.toLong())
+                true
+            }
+            else -> {
+                log("action ${cmd.verb}")
+                bridge.executeAction(LiveProtocol.toFramePixels(cmd, frame), frame)
+            }
+        }
+        log("action ${cmd?.verb} finished ok=$isDone")
+        actionsSoFar += if (isDone) "`$command`" else "`$command` (failed)"
         if (isLast && isDone) {
-            // Left unanswered like `done`. Asking "is it finished?" made Gemini repeat finished actions.
             finishRequest()
             return
         }
-        delay(if (cmd.verb in APP_SWITCH_VERBS) 1300L else 350L)
-        sendFrame()
-        val note = if (isDone) {
-            "`$command` worked. The newest frame shows the result. If the request is complete, call done."
-        } else {
-            "`$command` failed. The newest frame shows the screen."
-        }
-        socket?.send(LiveProtocol.actionResult(callId, isDone, note))
+        delay(if (cmd?.verb in APP_SWITCH_VERBS) 1300L else 350L)
+        continueRequest()
     }
 
     /** True on the third tap in a row at the same spot, which means the model is not getting anywhere. */
@@ -352,30 +337,21 @@ class GeminiLiveSession(
         return sameTapCount >= 2
     }
 
-    private fun onResponseDone(response: JSONObject) {
-        response.optJSONObject("usage")?.let { contextTokens = it.optInt("input_tokens", contextTokens) }
-        if (!acceptsCalls || pendingCalls > 0) return
-        val output = response.optJSONArray("output")
-        val hasCall = (0 until (output?.length() ?: 0)).any {
-            output?.optJSONObject(it)?.optString("type") == "function_call"
-        }
-        if (!hasCall) finishRequest()
-    }
-
     private fun post(block: () -> Unit) {
         scope.launch { block() }
     }
 
-    /** Timings and costs only. Never log what the user said or typed. */
+    /** Timings only. Never log what the user said or typed. */
     private fun log(message: String) {
         Log.i("MiniSkydiveLive", message)
     }
 
     private companion object {
+        const val MISSING_KEY = "Add an OpenRouter key for live mode in MiniSkydive first"
         const val FRAME_INTERVAL_MS = 1000L
         const val ANSWER_TIMEOUT_MS = 12_000L
-        const val QUIET_AFTER_ACTION_MS = 5_000L
-        const val MAX_CONTEXT_TOKENS = 20_000
+        const val KEEP_WARM_MS = 5 * 60_000L
+        const val AUDIO_CHUNK_BYTES = 3200 // 100 ms
         val APP_SWITCH_VERBS = setOf("open_app", "open_url")
     }
 }
