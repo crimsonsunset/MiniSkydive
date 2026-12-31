@@ -499,6 +499,41 @@ class SkydiveMobileBrainTest {
     }
 
     @Test
+    fun testModelThatOnlyRepeatsItselfStopsAtTheStepLimit() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var turns = 0
+        val bridge = object : ExecutorBridge {
+            override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean = true
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) {}
+            override fun onStateChanged(state: BrainState, detail: String) {}
+        }
+        val transport = object : LlmTransport {
+            override fun streamFastAction(settings: AgentSettings, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+                // The `done` only ends the test if the step limit does not.
+                val out = if (++turns > 50) "done \"gave up\"\n" else "scroll 240 500 0 -3\n"
+                onTokenChunk(out)
+                return out
+            }
+
+            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray) = ReflectionDecision(false, true, "keep scrolling")
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun cancelActiveCall() {}
+        }
+        SkydiveMobileBrain(
+            bridge = bridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm", maxSteps = 6) },
+            transport = transport,
+            scope = TestScope(dispatcher),
+            ioDispatcher = dispatcher,
+        ).onUserUtterance("Keep scrolling")
+        advanceUntilIdle()
+
+        assertTrue("expected at most 6 turns, got $turns", turns <= 6)
+    }
+
+    @Test
     fun testVoiceFillerEnergyAndStopExitPhrases() {
         assertTrue(VoiceInputController.isVoiceFiller("嗯"))
         assertTrue(VoiceInputController.isVoiceFiller("啊。"))

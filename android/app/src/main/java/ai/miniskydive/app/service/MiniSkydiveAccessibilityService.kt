@@ -148,19 +148,21 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
         }
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        val capture: suspend () -> Bitmap? = {
-            awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }
-        }
-        // Android rejects captures of the same window less than 333 ms apart, so retry once after that.
-        val bitmap = capture() ?: run {
-            delay(350L)
-            capture()
-        }
-        return bitmap?.let { Capture(it, bounds.left, bounds.top) }
+        return awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top) }
     }
 
-    /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
+    /**
+     * Take a screenshot, trying once more if the first request fails. Android rejects captures of the same display or
+     * window less than 333 ms apart, and a rejected request does not restart that wait.
+     */
     private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
+        requestScreenshot(request) ?: run {
+            delay(350L)
+            requestScreenshot(request)
+        }
+
+    /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
+    private suspend fun requestScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
         withTimeoutOrNull(2500L) {
             val deferred = CompletableDeferred<Bitmap?>()
             request(object : TakeScreenshotCallback {

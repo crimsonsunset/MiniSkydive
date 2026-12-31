@@ -448,6 +448,8 @@ class SkydiveMobileBrain(
                 )
 
                 burstSteps = 0
+                // A check without an action still counts, or a model that keeps repeating itself never reaches maxSteps.
+                if (!didUiMutationInTurn) totalSteps++
                 if (decision.taskCompleted) {
                     if (spokenTextsInTurn.isEmpty()) {
                         val doneText = sawDoneCmd?.text?.trim().orEmpty()
