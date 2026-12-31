@@ -632,6 +632,20 @@ class DynamicASR:
         self._local = local_asr
         self._http = http_asr
         self._ws = ws_asr
+        self._realtime: Any = None
+        self._warm_task: asyncio.Task[None] | None = None
+
+    def _uses_realtime(self) -> bool:
+        """Return True when remote mode points at a `/v1/realtime` WebSocket."""
+        from .realtime_asr import is_realtime_asr_endpoint
+
+        return self._effective_mode() == "http" and is_realtime_asr_endpoint(self.cfg.endpoint)
+
+    def _local_backend(self) -> LocalSenseVoiceASR:
+        """Return the on-device recognizer, creating it on first use."""
+        if self._local is None:
+            self._local = LocalSenseVoiceASR(self.cfg)
+        return self._local
 
     def _effective_mode(self) -> str:
         mode = (self.cfg.mode or "local").strip().lower()
@@ -649,20 +663,26 @@ class DynamicASR:
             return f"ws:{self.cfg.model}"
         if m == "mock":
             return "mock"
+        if self._uses_realtime():
+            return f"realtime:{self.cfg.model}"
         return f"http:{self.cfg.model}"
 
     def _active_backend(self) -> FastASR:
         m = self._effective_mode()
         if m == "local":
-            if self._local is None:
-                self._local = LocalSenseVoiceASR(self.cfg)
-            return self._local
+            return self._local_backend()
         if m == "ws":
             if self._ws is None:
                 self._ws = WebSocketStreamingASR(self.cfg)
             return self._ws
         if m == "mock":
             return MockASR()
+        if self._uses_realtime():
+            if self._realtime is None:
+                from .realtime_asr import RealtimeASR
+
+                self._realtime = RealtimeASR(self.cfg)
+            return self._realtime
         if self._http is None:
             self._http = HttpFastASR(self.cfg)
         return self._http
@@ -674,9 +694,35 @@ class DynamicASR:
                 await backend.prewarm()  # type: ignore[attr-defined]
 
     async def transcribe(self, pcm: bytes, rate: int) -> ASREvent:
-        return await self._active_backend().transcribe(pcm, rate)
+        """Transcribe a finished utterance; a failed realtime call falls back to the on-device model."""
+        if not self._uses_realtime():
+            return await self._active_backend().transcribe(pcm, rate)
+        try:
+            return await self._active_backend().transcribe(pcm, rate)
+        except Exception as exc:
+            print(f"[ASR WARN] {type(exc).__name__}: {str(exc)[:200]}; using on-device model", flush=True)
+            return await self._local_backend().transcribe(pcm, rate)
+
+    async def _warm_realtime(self) -> None:
+        """Open the realtime socket; a failure here is handled again when the utterance ends."""
+        try:
+            await self._active_backend().prewarm()  # type: ignore[attr-defined]
+        except Exception as exc:
+            print(f"[ASR WARN] realtime prewarm: {type(exc).__name__}", flush=True)
+
+    async def transcribe_partial(self, pcm: bytes, rate: int) -> ASREvent:
+        """Transcribe speech in progress; realtime setups use the fast on-device model for this."""
+        if not self._uses_realtime():
+            return await self._active_backend().transcribe(pcm, rate)
+        if self._warm_task is None or self._warm_task.done():
+            self._warm_task = asyncio.create_task(self._warm_realtime())
+        return await self._local_backend().transcribe(pcm, rate)
 
     async def aclose(self) -> None:
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+        if self._realtime is not None:
+            await self._realtime.aclose()
         if self._http is not None:
             await self._http.aclose()
         if self._local is not None:

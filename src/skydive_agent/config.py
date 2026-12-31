@@ -144,6 +144,7 @@ class ASRConfig:
     api_key_value: str = ""
     api_key_cleared: bool = False
     language: str = ""
+    keywords: list[str] = field(default_factory=list)  # Names to spell right (realtime endpoints only)
     timeout_s: float = 15.0
 
     def api_key(self) -> str | None:
