@@ -82,13 +82,13 @@ object LiveProtocol {
             "Aim at the center of the target. " +
             "Look at the newest frame before you decide. Fill in `remaining` honestly: a plain tap, scroll or drag leaves nothing. " +
             "If the thing the user named is not visible yet, open the screen that leads to it and say in `remaining` " +
-            "what to tap there. Do only what was asked, and never repeat an action that already worked. " +
+            "what to tap there. To open an app always use `open_app`. Do only what was asked, and never repeat an action that already worked. " +
             "Do not speak. To answer a question or explain why you cannot do something, use `done \"one short sentence\"`."
 
     private const val ACT_DESCRIPTION =
         "Run one action on the screen. `command` is exactly one line in one of these forms: " +
             "`click X Y`, `double_click X Y`, `long_press X Y`, `drag X1 Y1 X2 Y2`, " +
-            "`scroll X Y DX DY` (DX and DY are -10..10; DY -5 shows content one third of a screen further down, DY 5 further up), " +
+            "`scroll X Y DX DY` (DX and DY are -10..10. `scroll 500 500 0 -8` moves DOWN to lower content, `scroll 500 500 0 8` moves back UP. X Y must be inside the list to move), " +
             "`type \"text\"` (into the focused field), `press back`, `press home`, `press enter`, " +
             "`open_app \"App name\"`, `open_url \"https://...\"`, `wait 500`, " +
             "`done` (the request is complete), `done \"short answer\"`."
@@ -103,14 +103,11 @@ object LiveProtocol {
 
     private val NOTHING_REMAINING = setOf("", "none", "nothing", "done")
 
-    /** First message of every connection. Gemini Live accepts settings only once, so progress goes in here too. */
-    fun sessionUpdate(actionsSoFar: List<String>): JSONObject {
-        val progress = if (actionsSoFar.isEmpty()) {
-            ""
-        } else {
-            " The user's request is already in progress. Actions already done, in order: ${actionsSoFar.joinToString(", ")}. " +
-                "The frame shows the screen after them. Do only the next step, or call act with `done` if the request is complete."
-        }
+    /**
+     * First message of every connection. Gemini Live accepts settings only once, so [progress] from earlier steps of
+     * the same request goes in here too.
+     */
+    fun sessionUpdate(progress: String): JSONObject {
         val parameters = JSONObject()
             .put("type", "object")
             .put(
@@ -145,6 +142,25 @@ object LiveProtocol {
 
     /** Ends the spoken turn. Gemini Live starts answering without a separate `response.create`. */
     fun commitAudio(): JSONObject = event("input_audio_buffer.commit")
+
+    /** Describe the steps already taken for a request, or return an empty string on the first step. */
+    fun describeProgress(actions: List<String>, remaining: String, isScreenUnchanged: Boolean): String {
+        if (actions.isEmpty()) return ""
+        val unchanged = if (isScreenUnchanged) {
+            " The screen did NOT change after the last action, so do not repeat it: a list that no longer scrolls is at its " +
+                "end, and a tap that did nothing missed its target."
+        } else {
+            ""
+        }
+        val left = if (isLastAction(remaining)) "" else " Before the last action you noted this was left: $remaining."
+        return " The user's request is already in progress. Actions already done, in order: ${actions.joinToString(", ")}." +
+            "$left$unchanged The frame shows the screen now. Do only the next step, or call act with `done` if every part " +
+            "of the request is complete."
+    }
+
+    /** Parse one action line. Gemini often writes coordinates as `click 631, 91`. */
+    fun parseCommand(command: String): ActionCommand? =
+        ActionParser.parseLine(if ('"' in command) command else command.replace(',', ' '))
 
     /** True when the model says nothing is left to do after this action. */
     fun isLastAction(remaining: String): Boolean = remaining.trim().trimEnd('.').lowercase() in NOTHING_REMAINING
