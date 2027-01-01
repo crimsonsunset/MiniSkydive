@@ -77,7 +77,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private data class Capture(val bitmap: Bitmap, val left: Int = 0, val top: Int = 0)
+    private data class Capture(val bitmap: Bitmap, val left: Int = 0, val top: Int = 0, val windowId: Int? = null)
 
     /**
      * Capture what the model should see. On XR devices this is the active app window only: the default display there
@@ -115,6 +115,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 seq = frameSeq.incrementAndGet(),
                 offsetX = capture.left,
                 offsetY = capture.top,
+                windowId = capture.windowId,
             )
         }
     }
@@ -138,17 +139,23 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Capture the focused app window, or a blank frame when no app is open so `open_app` still works. */
+    /**
+     * Capture the focused app window, or a blank frame when no app is open so `open_app` still works.
+     * MiniSkydive's own window is skipped because its settings page shows API keys.
+     */
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private suspend fun captureActiveWindow(): Capture? {
-        val appWindows = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName != null }
+        val appWindows = windows.filter {
+            val owner = it.root?.packageName?.toString()
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && owner != null && owner != packageName
+        }
         val window = appWindows.firstOrNull { it.isActive } ?: appWindows.firstOrNull { it.isFocused } ?: appWindows.firstOrNull()
         if (window == null) {
             val (w, h) = currentPhysicalSize()
             return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
         }
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        return awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top) }
+        return awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top, window.id) }
     }
 
     /**
@@ -187,13 +194,27 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             deferred.await()
         }
 
+    /**
+     * Update a window screenshot to where that window is now, or null if it is gone. A page that was still sliding in
+     * when captured reports a position off to the side, and a touch there minimizes every window on XR.
+     */
+    private fun atCurrentPosition(snap: ScreenSnapshot): ScreenSnapshot? {
+        val windowId = snap.windowId ?: return snap
+        val window = windows.firstOrNull { it.id == windowId } ?: return null
+        val bounds = Rect().also { window.getBoundsInScreen(it) }
+        return snap.copy(offsetX = bounds.left, offsetY = bounds.top)
+    }
+
+    /** Run one model command. Touches fail instead of landing elsewhere when the captured window is gone. */
     suspend fun performCommand(
         cmd: ActionCommand,
         snap: ScreenSnapshot?,
         onTouchFeedback: ((Float, Float) -> Unit)? = null,
     ): Boolean {
         val (curW, curH) = currentPhysicalSize()
-        val frame = snap ?: ScreenSnapshot(ByteArray(0), curW, curH, curW, curH, seq = 0)
+        val current = snap?.let { atCurrentPosition(it) }
+        if (snap != null && current == null && cmd.verb !in setOf("type", "press", "open_app", "open_url")) return false
+        val frame = current ?: ScreenSnapshot(ByteArray(0), curW, curH, curW, curH, seq = 0)
         val toDisplay = { x: Float, y: Float -> CoordinateMapper.toDisplay(x, y, frame) }
 
         return when (cmd.verb) {
