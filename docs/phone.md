@@ -25,6 +25,14 @@ android/install_app.sh <adb-serial> --no-build   # reuse dist/MiniSkydive-Androi
 - Read the steps and timing of the last command: `adb -s <serial> shell content read --uri content://ai.miniskydive.app.adb/trace`
 - Send one raw drag in display pixels, for example to test an XR window handle: `printf '960 200 1300 200' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/drag`. The result is in `adb -s <serial> logcat -d -s MiniSkydive`
 
+### Gemini Live mode (experimental)
+
+Turn on **Gemini Live mode** in the app, enter an OpenRouter key in that section, then tap **Save and start**. Turn it off the same way to return to screenshot mode. No rebuild is needed.
+
+- Your voice and the screen go to Gemini 4 Live from the moment you start talking until the request ends. The badge shows a red **Streaming** during that time. An idle connection may stay open, but no audio or screen is sent on it.
+- Say "stop", or tap **Stop**, to end the current request. Losing the connection also ends it.
+- Typed commands still use the model in the **Model** section, so that needs its own key.
+
 ---
 
 ## Option 2 · Control from Desktop via USB or Wireless ADB
