@@ -176,12 +176,6 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         brain.interrupt(reason, silent)
     }
 
-    /** Typed commands always use the screenshot model, because Gemini Live only links the screen to speech. */
-    private fun submitTypedCommand(text: String) {
-        liveSession.stop()
-        brain.onUserUtterance(text, isPartial = false)
-    }
-
     /** Switch between screenshot mode and live mode after the setting changed. */
     private fun applySelectedMode() {
         val wantsLive = prefs.load().liveModeEnabled
@@ -616,9 +610,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             if (txt.isNotEmpty()) {
                 input.setText("")
                 closeInputDrawer()
+                // Typed commands always use the screenshot model, because Gemini Live only links the screen to speech.
+                liveSession.stop()
                 stopTts()
                 historyEntry = if (passwordGuard.check()) null else history.begin(txt)
-                submitTypedCommand(txt)
+                brain.onUserUtterance(txt, isPartial = false)
             }
         }
         val closeDrawerBtn = pillIconButton("✕") {
