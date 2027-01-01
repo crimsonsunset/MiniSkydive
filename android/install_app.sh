@@ -3,7 +3,7 @@
 #
 #   android/install_app.sh <adb-serial> [--no-build]
 #
-# Optional model settings come from the environment, or from ~/.config/miniskydive/env (chmod 600):
+# Optional model settings are read from ~/.cursor/secrets.env, which is outside this repo. Never put a key in the repo:
 #   MINISKYDIVE_LLM_BASE_URL, MINISKYDIVE_LLM_MODEL, MINISKYDIVE_LLM_API_KEY
 # They are sent over stdin, so the key is never in a process list or log. Settings already on the device are kept.
 set -euo pipefail
@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APK="$SCRIPT_DIR/../dist/MiniSkydive-Android.apk"
 PKG="ai.miniskydive.app"
 SERVICE="$PKG/$PKG.service.MiniSkydiveAccessibilityService"
-ENV_FILE="${MINISKYDIVE_ENV_FILE:-$HOME/.config/miniskydive/env}"
+ENV_FILE="${MINISKYDIVE_ENV_FILE:-$HOME/.cursor/secrets.env}"
 
 on_device() { adb -s "$SERIAL" shell "$@"; }
 
@@ -51,7 +51,8 @@ for attempt in $(seq 1 20); do
 done
 
 if [ -f "$ENV_FILE" ]; then
-  set -a; . "$ENV_FILE"; set +a
+  . "$ENV_FILE"
+  export MINISKYDIVE_LLM_BASE_URL MINISKYDIVE_LLM_MODEL MINISKYDIVE_LLM_API_KEY
 fi
 if [ -n "${MINISKYDIVE_LLM_API_KEY:-}" ]; then
   echo "==> Saving model settings (${MINISKYDIVE_LLM_MODEL:-unchanged model})"
