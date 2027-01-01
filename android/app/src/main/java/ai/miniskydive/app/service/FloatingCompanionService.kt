@@ -369,17 +369,17 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val capsule = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = roundedBg("#F00F172A", "#6366F1", radiusDp = 28f, strokeDp = 1.4f)
+            setPadding(barDp(10), barDp(7), barDp(10), barDp(7))
+            background = roundedBg("#F00F172A", "#6366F1", radiusDp = 28f * barScale, strokeDp = 1.4f)
         }
 
         val badge = TextView(this).apply {
             text = "● Listening"
             setTextColor(Color.parseColor("#10B981"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedBg("#2610B981", "#10B981", radiusDp = 18f, strokeDp = 1f)
+            setPadding(barDp(10), barDp(5), barDp(10), barDp(5))
+            background = roundedBg("#2610B981", "#10B981", radiusDp = 18f * barScale, strokeDp = 1f)
             setOnClickListener {
                 stopTts()
                 if (brain.isRunning()) {
@@ -401,10 +401,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             text = "■ Stop"
             visibility = View.GONE
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedBg("#E11D48", "#FB7185", radiusDp = 16f, strokeDp = 1f)
+            setPadding(barDp(10), barDp(5), barDp(10), barDp(5))
+            background = roundedBg("#E11D48", "#FB7185", radiusDp = 16f * barScale, strokeDp = 1f)
             setOnClickListener {
                 closeInputDrawer()
                 stopTts()
@@ -414,11 +414,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val stopLp = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = dp(6) }
+        ).apply { leftMargin = barDp(6) }
         capsule.addView(stopBtn, stopLp)
         stopButton = stopBtn
 
-        val ttsBtn = pillIconButton(if (prefs.load().ttsEnabled) "🔊" else "🔇") {
+        val ttsBtn = pillIconButton(if (prefs.load().ttsEnabled) "🔊" else "🔇", barScale) {
             val cur = prefs.load()
             val next = !cur.ttsEnabled
             prefs.save(cur.copy(ttsEnabled = next))
@@ -427,10 +427,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             showFloatingBubble(if (next) "Spoken replies on" else "Spoken replies off", autoHideMs = 2500L)
         }
         ttsToggleBtn = ttsBtn
-        val kbdBtn = pillIconButton("⌨") {
+        val kbdBtn = pillIconButton("⌨", barScale) {
             toggleInputDrawer()
         }
-        val setBtn = pillIconButton("⚙") {
+        val setBtn = pillIconButton("⚙", barScale) {
             closeInputDrawer()
             val i = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -440,16 +440,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val closeBtn = TextView(this).apply {
             text = "✕"
             setTextColor(Color.parseColor("#FDA4AF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f, strokeDp = 1f)
+            setPadding(barDp(9), barDp(5), barDp(9), barDp(5))
+            background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f * barScale, strokeDp = 1f)
             setOnClickListener { shutdownAndExit() }
         }
-        capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
-        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-        capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-        capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
+        capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(6) })
+        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
+        capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
+        capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -579,13 +579,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
     }
 
-    private fun pillIconButton(label: String, onClick: () -> Unit): TextView =
+    /** Small rounded button. Pass [barScale] as [scale] for buttons on the control bar. */
+    private fun pillIconButton(label: String, scale: Float = 1f, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
             setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = roundedBg("#1E293B", "#475569", radiusDp = 15f, strokeDp = 1f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale)
+            setPadding(dp(9 * scale), dp(5 * scale), dp(9 * scale), dp(5 * scale))
+            background = roundedBg("#1E293B", "#475569", radiusDp = 15f * scale, strokeDp = 1f)
             setOnClickListener { onClick() }
         }
 
@@ -749,7 +750,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
             badge.text = title
             badge.setTextColor(Color.parseColor(fg))
-            badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
+            badge.background = roundedBg("#240F172A", border, radiusDp = 18f * barScale, strokeDp = 1f)
             stopButton?.visibility = if (state == BrainState.WORKING || state == BrainState.PLANNING) {
                 View.VISIBLE
             } else {
@@ -765,8 +766,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.post { shutdownAndExit() }
     }
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+    /** The control bar is twice as big on glasses and tablets. On a phone that would not fit. */
+    private val barScale: Float
+        get() = if (resources.configuration.smallestScreenWidthDp >= 600) 2f else 1f
+
+    /** Converts a control bar size to pixels. */
+    private fun barDp(v: Int): Int = dp(v * barScale)
+
+    private fun dp(v: Int): Int = dp(v.toFloat())
+
+    /** Converts dp to pixels. */
+    private fun dp(v: Float): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
     private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Float, strokeDp: Float): GradientDrawable =
         GradientDrawable().apply {
