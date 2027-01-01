@@ -9,6 +9,7 @@ import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.PasswordGuard
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TaskTrace
 import ai.miniskydive.app.brain.TranscriptHistory
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.LiveTranscriptOverlay
@@ -146,6 +147,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 closeInputDrawer()
                 stopTts()
                 brain.interrupt("notification_stop")
+            }
+            ACTION_RUN_COMMAND -> {
+                if (!isRunningService) startCompanion()
+                if (intent.getBooleanExtra(EXTRA_FRESH, false)) brain.memory.clear()
+                val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                if (text.isNotBlank()) {
+                    historyEntry = if (passwordGuard.check()) null else history.begin(text)
+                }
+                brain.onUserUtterance(text)
             }
             else -> {
                 if (!isRunningService) {
@@ -613,11 +623,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override suspend fun captureScreen(): ScreenSnapshot? {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return null
-        return svc.captureScreenSnapshot()
+        return svc.captureScreenSnapshot().also { trace.add("capture", ok = it != null) }
     }
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
+        trace.add("action", cmd.raw)
         val entry = historyEntry
         val description = TranscriptHistory.describe(cmd, hideText = passwordGuard.check())
         val isDone = try {
@@ -628,9 +639,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             history.addAction(entry, "$description (interrupted)")
             throw e
         }
+        trace.add("action_end", cmd.verb, isDone)
         history.addAction(entry, if (isDone) description else "Failed: $description")
         return isDone
     }
+
+    override fun onTaskStarted(goal: String) = trace.begin(goal, prefs.load().llmModel)
+
+    override fun onTaskFinished() = trace.finish()
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
         history.addAction(historyEntry, TranscriptHistory.describe(cmd))
@@ -638,6 +654,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onAssistantSay(text: String) {
+        trace.add("say", text)
         history.addAction(historyEntry, "Said: $text")
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
@@ -719,6 +736,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onStateChanged(state: BrainState, detail: String) {
+        trace.add("state", state.name)
         mainHandler.post {
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
@@ -762,6 +780,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         private const val NOTIF_ID = 8790
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
+        const val ACTION_RUN_COMMAND = "ai.miniskydive.app.RUN_COMMAND"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_FRESH = "fresh"
+
+        val trace = TaskTrace()
 
         @Volatile
         var isRunningService: Boolean = false
