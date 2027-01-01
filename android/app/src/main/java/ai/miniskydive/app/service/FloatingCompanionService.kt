@@ -231,7 +231,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "MiniSkydive voice assistant",
+            "Gala voice assistant",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -286,11 +286,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun setVoiceLive(enable: Boolean) {
         if (enable && !hasMicPermission()) {
             brain.setLiveListening(false)
-            showFloatingBubble("Allow microphone access in the MiniSkydive app first", autoHideMs = 5000L)
+            showFloatingBubble("Allow microphone access in the Gala app first", autoHideMs = 5000L)
             return
         }
         if (enable && !microphoneForeground) {
-            showFloatingBubble("Open MiniSkydive and tap Save and start to turn on voice", autoHideMs = 5000L)
+            showFloatingBubble("Open Gala and tap Save and start to turn on voice", autoHideMs = 5000L)
             return
         }
         brain.setLiveListening(enable)

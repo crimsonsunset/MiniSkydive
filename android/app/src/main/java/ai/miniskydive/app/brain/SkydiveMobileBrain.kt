@@ -185,7 +185,7 @@ class SkydiveMobileBrain(
     private suspend fun runClosedLoop(goal: String, myGen: Long) {
         val settings = settingsProvider()
         if (settings.llmBaseUrl.isBlank()) {
-            bridge.onAssistantSay("Add the model Base URL and API key in MiniSkydive first")
+            bridge.onAssistantSay("Add the model Base URL and API key in Gala first")
             bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Model not set up")
             return
         }
@@ -207,7 +207,7 @@ class SkydiveMobileBrain(
             val rawSnap = bridge.captureScreen()
             if (runGeneration.get() != myGen || isShutdown.get()) return
             if (rawSnap == null) {
-                bridge.onAssistantSay("I can't see the screen. Turn on the MiniSkydive accessibility service first")
+                bridge.onAssistantSay("I can't see the screen. Turn on the Gala accessibility service first")
                 bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Accessibility access needed")
                 return
             }

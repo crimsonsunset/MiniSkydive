@@ -91,7 +91,7 @@ class MainActivity : AppCompatActivity() {
         })
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "MiniSkydive"
+            text = "Gala"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             paint.isFakeBoldText = true
@@ -120,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         val permCard = sectionCard("Permissions")
         accStatusLabel = statusTag()
         permCard.addView(
-            permissionRow("Accessibility service", "Lets MiniSkydive see the screen and tap for you", accStatusLabel, "Turn on") {
+            permissionRow("Accessibility service", "Lets Gala see the screen and tap for you", accStatusLabel, "Turn on") {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         )
@@ -284,7 +284,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!isAccessibilityEnabled()) {
-            Toast.makeText(this, "Saved. Now turn on the MiniSkydive accessibility service", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Saved. Now turn on the Gala accessibility service", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
@@ -292,7 +292,7 @@ class MainActivity : AppCompatActivity() {
         val svcIntent = Intent(this, FloatingCompanionService::class.java)
         ContextCompat.startForegroundService(this, svcIntent)
         headerStopBtn?.visibility = View.VISIBLE
-        Toast.makeText(this, "MiniSkydive is running. Tap ✕ on the floating controls to exit", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Gala is running. Tap ✕ on the floating controls to exit", Toast.LENGTH_LONG).show()
     }
 
     private fun stopCompanionService() {
@@ -306,7 +306,7 @@ class MainActivity : AppCompatActivity() {
         }
         stopService(Intent(this, FloatingCompanionService::class.java))
         headerStopBtn?.visibility = View.GONE
-        Toast.makeText(this, "MiniSkydive stopped", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Gala stopped", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshPermissionBadges() {

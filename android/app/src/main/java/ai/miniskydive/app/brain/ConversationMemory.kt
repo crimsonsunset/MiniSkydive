@@ -21,7 +21,7 @@ data class ScreenSnapshot(
 )
 
 object MobilePrompts {
-    const val SYSTEM_PROMPT = """You are MiniSkydive, a real-time voice & vision Android phone agent ("You Speak, I Act").
+    const val SYSTEM_PROMPT = """You are Gala, a real-time voice & vision Android phone agent ("You Speak, I Act").
 You observe live Android phone screenshots in exact pixel coordinates `(0, 0)` top-left to `(W, H)` bottom-right.
 
 You operate in two modes sharing this conversation memory:
