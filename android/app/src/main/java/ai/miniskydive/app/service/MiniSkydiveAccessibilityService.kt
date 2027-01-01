@@ -86,7 +86,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
      * is the composited headset view, which can include the room and does not line up with touch coordinates.
      */
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        val capture = (if (usesWindowCapture()) captureActiveWindow() else captureDisplay()) ?: return null
+        val capture = if (usesWindowCapture()) {
+            captureWithRetry { captureActiveWindow() } ?: blankCapture()
+        } else {
+            captureWithRetry { captureDisplay() }
+        } ?: return null
         val rawBitmap = capture.bitmap
 
         return withContext(Dispatchers.Default) {
@@ -136,14 +140,14 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         return try {
             // The hook posts to the main thread. Then the windows need a frame to hide and a few more to leave the screen.
             withContext(Dispatchers.Main) { repeat(OVERLAY_HIDE_FRAMES) { awaitFrame() } }
-            awaitScreenshot { takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, it) }?.let { Capture(it) }
+            requestScreenshot { takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, it) }?.let { Capture(it) }
         } finally {
             overlayVisibilityHook?.invoke(true)
         }
     }
 
     /**
-     * Capture the focused app window, or a blank frame when no app is open so `open_app` still works.
+     * Capture the focused app window, or a blank frame when no app is open. Returns null if the screenshot fails.
      * MiniSkydive's own window is skipped because its settings page shows API keys.
      */
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -153,22 +157,25 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION && owner != null && owner != packageName
         }
         val window = appWindows.firstOrNull { it.isActive } ?: appWindows.firstOrNull { it.isFocused } ?: appWindows.firstOrNull()
-        if (window == null) {
-            val (w, h) = currentPhysicalSize()
-            return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
-        }
+        if (window == null) return blankCapture()
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        return awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top, window.id) }
+        return requestScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top, window.id) }
+    }
+
+    /** A black frame for when no window can be shown, such as a secure app. `open_app` still works, touches fail. */
+    private fun blankCapture(): Capture {
+        val (w, h) = currentPhysicalSize()
+        return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), windowId = NO_WINDOW)
     }
 
     /**
-     * Take a screenshot, trying once more if the first request fails. Android rejects captures of the same display or
-     * window less than 333 ms apart, and a rejected request does not restart that wait.
+     * Capture, trying once more if the first attempt fails. Android rejects captures of the same display or window
+     * less than 333 ms apart, and a rejected request does not restart that wait.
      */
-    private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
-        requestScreenshot(request) ?: run {
+    private suspend fun captureWithRetry(capture: suspend () -> Capture?): Capture? =
+        capture() ?: run {
             delay(350L)
-            requestScreenshot(request)
+            capture()
         }
 
     /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
@@ -198,14 +205,19 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
 
     /**
-     * Update a window screenshot to where that window is now, or null if it is gone. A page that was still sliding in
+     * Update a window screenshot to the window's current position and size, or null if it is gone. A page that was still sliding in
      * when captured reports a position off to the side, and a touch there minimizes every window on XR.
      */
-    private fun atCurrentPosition(snap: ScreenSnapshot): ScreenSnapshot? {
+    fun atCurrentPosition(snap: ScreenSnapshot): ScreenSnapshot? {
         val windowId = snap.windowId ?: return snap
         val window = windows.firstOrNull { it.id == windowId } ?: return null
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        return snap.copy(offsetX = bounds.left, offsetY = bounds.top)
+        return snap.copy(
+            physWidth = bounds.width(),
+            physHeight = bounds.height(),
+            offsetX = bounds.left,
+            offsetY = bounds.top,
+        )
     }
 
     /** Run one model command. Touches fail instead of landing elsewhere when the captured window is gone. */
@@ -325,9 +337,13 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             }
         } ?: false
 
+    /** The active window to type into, or null for MiniSkydive's own windows so a command cannot overwrite its settings. */
+    private fun activeAppRoot(): AccessibilityNodeInfo? =
+        rootInActiveWindow?.takeIf { it.packageName?.toString() != packageName }
+
     private fun injectText(text: String): Boolean {
         if (text.isEmpty()) return false
-        val root = rootInActiveWindow
+        val root = activeAppRoot()
         val target = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: findFirstEditableNode(root)
             ?: return false
@@ -363,7 +379,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "recent", "recents", "apps" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             "enter", "return", "search", "send" -> {
-                val root = rootInActiveWindow
+                val root = activeAppRoot()
                 val node = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(root)
                 node?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) ?: false
             }
@@ -433,6 +449,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val NO_WINDOW = -1
         private const val OVERLAY_HIDE_FRAMES = 6
 
         @Volatile

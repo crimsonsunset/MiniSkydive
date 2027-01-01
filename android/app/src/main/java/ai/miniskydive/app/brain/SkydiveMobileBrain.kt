@@ -197,7 +197,7 @@ class SkydiveMobileBrain(
         var duplicateActionStreak = 0
         var reflectionHint = ""
         var lastActionWorked = true
-        var previousSnap: ScreenSnapshot? = null
+        var snapBeforeAction: ScreenSnapshot? = null
 
         while (totalSteps < maxSteps) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -213,8 +213,8 @@ class SkydiveMobileBrain(
             }
 
             val promptSnap = applyCrosshairIfNeeded(rawSnap, lastExecutedCmd)
-            val isScreenUnchanged = previousSnap?.jpegBytes?.contentEquals(rawSnap.jpegBytes) == true
-            previousSnap = rawSnap
+            val isScreenUnchanged = snapBeforeAction?.jpegBytes?.contentEquals(rawSnap.jpegBytes) == true
+            snapBeforeAction = null
             val userTurnPrompt = buildFastStepPrompt(
                 goal = goal,
                 snap = promptSnap,
@@ -339,7 +339,7 @@ class SkydiveMobileBrain(
 
                         // Allow immediate `type` (focus-then-type pattern) in the same turn after 300ms focus settle
                         val nextVerb = parsedCommands.getOrNull(idx + 1)?.verb
-                        if (nextVerb == "type") {
+                        if (nextVerb == "type" && lastActionWorked) {
                             delay(300L)
                         } else {
                             delay(320L)
@@ -354,7 +354,7 @@ class SkydiveMobileBrain(
                         burstSteps++
 
                         val nextCmd = parsedCommands.getOrNull(idx + 1)
-                        if (nextCmd != null && nextCmd.verb == "press" &&
+                        if (lastActionWorked && nextCmd != null && nextCmd.verb == "press" &&
                             nextCmd.keys.any { it in setOf("enter", "return", "search") }
                         ) {
                             delay(160L)
@@ -407,6 +407,8 @@ class SkydiveMobileBrain(
                 idx++
             }
 
+            if (didUiMutationInTurn) snapBeforeAction = rawSnap
+
             // Decide whether we are finished, continuing fast burst, or running slow reflection
             if (sawDoneCmd != null && !didUiMutationInTurn) {
                 // Model observed the current screen and confirmed completion without blind unverified clicks.
@@ -433,7 +435,7 @@ class SkydiveMobileBrain(
                 val verifyAnnotated = applyCrosshairIfNeeded(verifySnap, lastExecutedCmd)
                 val reflectPrompt = "[MODE: SLOW_REFLECT]\n" +
                     "User goal: $goal\n" +
-                    "Last action: `${lastExecutedCmd?.raw ?: "none"}`.\n" +
+                    "Last action: `${lastExecutedCmd?.raw ?: "none"}`. ${describeLastAction(lastActionWorked, false)}\n" +
                     "Inspect the latest phone screenshot (${verifyAnnotated.width}x${verifyAnnotated.height} px) and return JSON ONLY: " +
                     "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}"
 
