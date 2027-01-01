@@ -11,6 +11,20 @@ MiniSkydive supports two ways to control an Android phone with real-time voice, 
    - **Microphone** (built-in offline `SenseVoice-Small int8` + `Silero VAD` are pre-bundled inside the APK — **zero ASR key or model download required**).
 3. Paste your OpenAI-compatible **Vision LLM** Base URL, Model ID, and API Key (one-tap **Paste** button next to every field), then tap **Save & Launch Floating Capsule**.
 
+### Build and install from source (phone, XR glasses or emulator)
+
+```bash
+android/install_app.sh <adb-serial>              # build, test, install, grant permissions, turn on the service, start
+android/install_app.sh <adb-serial> --no-build   # reuse dist/MiniSkydive-Android.apk
+```
+
+- Get the serial from `adb devices`. The screen must be on and unlocked, because Android only allows microphone use when the app starts on screen.
+- Builds from every worktree are signed with one key, `~/.config/miniskydive/miniskydive-release.jks`, so updates install without an uninstall. Back it up. It is created from the first build if it is missing.
+- Enter the model key in the app's settings on the device. To have the script set it, put `MINISKYDIVE_LLM_BASE_URL`, `MINISKYDIVE_LLM_MODEL` and `MINISKYDIVE_LLM_API_KEY` in `~/.cursor/secrets.env` (`chmod 600`). Never put a key in this repo. The script sends it over stdin and never prints it. Without those values, the settings on the device stay as they are.
+- Send a typed command from the computer: `printf 'Open Settings' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/command`
+- Read the steps and timing of the last command: `adb -s <serial> shell content read --uri content://ai.miniskydive.app.adb/trace`
+- Send one raw drag in display pixels, for example to test an XR window handle: `printf '960 200 1300 200' | adb -s <serial> shell content write --uri content://ai.miniskydive.app.adb/drag`. The result is in `adb -s <serial> logcat -d -s MiniSkydive`
+
 ---
 
 ## Option 2 · Control from Desktop via USB or Wireless ADB

@@ -17,6 +17,7 @@ data class ScreenSnapshot(
     val timestampMs: Long = System.currentTimeMillis(),
     val offsetX: Int = 0,
     val offsetY: Int = 0,
+    val windowId: Int? = null,
 )
 
 object MobilePrompts {
@@ -30,7 +31,7 @@ You operate in two modes sharing this conversation memory:
    - `double_click X Y` (double-tap)
    - `right_click X Y` (long-press 650ms)
    - `drag X1 Y1 X2 Y2` (touch swipe from X1,Y1 to X2,Y2)
-   - `scroll X Y DX DY` (`DY < 0` scrolls DOWN to see lower content; `DY > 0` scrolls UP)
+   - `scroll X Y DX DY` (DX and DY are -10..10. `scroll 640 500 0 -8` moves DOWN to lower content; `scroll 640 500 0 8` moves back UP. X Y must be inside the list or pane you want to move)
    - `type "text"` (type Chinese, English, or Emoji into the focused input field)
    - `press KEY` (`enter`, `back`, `home`, `recent`)
    - `open_app "App Name"` (direct launch, e.g. `open_app "Chrome"`, `open_app "Settings"`)
@@ -47,6 +48,8 @@ You operate in two modes sharing this conversation memory:
    - Prefer `open_app "App Name"` over swiping around the home screen to hunt for app icons. Once the requested app is open on screen, emit `say "..."` / `done` and STOP — do not open it again.
    - Emit ONE UI state-changing gesture per turn when navigating unfamiliar screens so you can verify the updated screenshot.
    - Before tapping an input box's Search/Send button, tap the input box first if unfocused, then `type "..."`, then `press enter` or tap the Search button.
+   - The on-screen keyboard can cover fields. If the next field is not clearly visible, `press back` once to close the keyboard, then tap the field. `type` replaces the text of the focused field, so check that the right field is focused first.
+   - Before saving a form, check on the screenshot that every requested value is in its own field.
    - Never execute destructive actions (payments, transfers, deleting messages/files) without user confirmation.
 
 2. `[MODE: SLOW_REFLECT]` — Verify whether the user's goal actually succeeded on the latest post-action screenshot.

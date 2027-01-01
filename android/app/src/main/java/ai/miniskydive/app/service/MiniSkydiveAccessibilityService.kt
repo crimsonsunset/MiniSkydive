@@ -77,14 +77,14 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private data class Capture(val bitmap: Bitmap, val left: Int = 0, val top: Int = 0)
+    private data class Capture(val bitmap: Bitmap, val left: Int = 0, val top: Int = 0, val windowId: Int? = null)
 
     /**
      * Capture what the model should see. On XR devices this is the active app window only: the default display there
      * is the composited headset view, which can include the room and does not line up with touch coordinates.
      */
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        val capture = (if (isXrDevice) captureActiveWindow() else captureDisplay()) ?: return null
+        val capture = (if (usesWindowCapture()) captureActiveWindow() else captureDisplay()) ?: return null
         val rawBitmap = capture.bitmap
 
         return withContext(Dispatchers.Default) {
@@ -115,6 +115,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 seq = frameSeq.incrementAndGet(),
                 offsetX = capture.left,
                 offsetY = capture.top,
+                windowId = capture.windowId,
             )
         }
     }
@@ -123,6 +124,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             packageManager.hasSystemFeature("android.software.xr.api.spatial")
     }
+
+    private fun usesWindowCapture(): Boolean =
+        isXrDevice || (forceWindowCapture && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 
     /** Capture the whole default display with MiniSkydive's own overlay hidden. */
     private suspend fun captureDisplay(): Capture? {
@@ -135,29 +139,37 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Capture the focused app window, or a blank frame when no app is open so `open_app` still works. */
+    /**
+     * Capture the focused app window, or a blank frame when no app is open so `open_app` still works.
+     * MiniSkydive's own window is skipped because its settings page shows API keys.
+     */
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private suspend fun captureActiveWindow(): Capture? {
-        val appWindows = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName != null }
+        val appWindows = windows.filter {
+            val owner = it.root?.packageName?.toString()
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && owner != null && owner != packageName
+        }
         val window = appWindows.firstOrNull { it.isActive } ?: appWindows.firstOrNull { it.isFocused } ?: appWindows.firstOrNull()
         if (window == null) {
             val (w, h) = currentPhysicalSize()
             return Capture(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
         }
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        val capture: suspend () -> Bitmap? = {
-            awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }
-        }
-        // Android rejects captures of the same window less than 333 ms apart, so retry once after that.
-        val bitmap = capture() ?: run {
-            delay(350L)
-            capture()
-        }
-        return bitmap?.let { Capture(it, bounds.left, bounds.top) }
+        return awaitScreenshot { takeScreenshotOfWindow(window.id, screenshotExecutor, it) }?.let { Capture(it, bounds.left, bounds.top, window.id) }
     }
 
-    /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
+    /**
+     * Take a screenshot, trying once more if the first request fails. Android rejects captures of the same display or
+     * window less than 333 ms apart, and a rejected request does not restart that wait.
+     */
     private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
+        requestScreenshot(request) ?: run {
+            delay(350L)
+            requestScreenshot(request)
+        }
+
+    /** Run one accessibility screenshot request and return a software bitmap, or null on failure or timeout. */
+    private suspend fun requestScreenshot(request: (TakeScreenshotCallback) -> Unit): Bitmap? =
         withTimeoutOrNull(2500L) {
             val deferred = CompletableDeferred<Bitmap?>()
             request(object : TakeScreenshotCallback {
@@ -182,22 +194,28 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             deferred.await()
         }
 
+    /**
+     * Update a window screenshot to where that window is now, or null if it is gone. A page that was still sliding in
+     * when captured reports a position off to the side, and a touch there minimizes every window on XR.
+     */
+    private fun atCurrentPosition(snap: ScreenSnapshot): ScreenSnapshot? {
+        val windowId = snap.windowId ?: return snap
+        val window = windows.firstOrNull { it.id == windowId } ?: return null
+        val bounds = Rect().also { window.getBoundsInScreen(it) }
+        return snap.copy(offsetX = bounds.left, offsetY = bounds.top)
+    }
+
+    /** Run one model command. Touches fail instead of landing elsewhere when the captured window is gone. */
     suspend fun performCommand(
         cmd: ActionCommand,
         snap: ScreenSnapshot?,
         onTouchFeedback: ((Float, Float) -> Unit)? = null,
     ): Boolean {
         val (curW, curH) = currentPhysicalSize()
-        val physW = snap?.physWidth ?: curW
-        val physH = snap?.physHeight ?: curH
-        val frameW = snap?.width ?: physW
-        val frameH = snap?.height ?: physH
-        val offsetX = snap?.offsetX ?: 0
-        val offsetY = snap?.offsetY ?: 0
-        val toDisplay = { x: Float, y: Float ->
-            val (px, py) = CoordinateMapper.toPhysical(x, y, frameW, frameH, physW, physH)
-            px + offsetX to py + offsetY
-        }
+        val current = snap?.let { atCurrentPosition(it) }
+        if (snap != null && current == null && cmd.verb !in setOf("type", "press", "open_app", "open_url")) return false
+        val frame = current ?: ScreenSnapshot(ByteArray(0), curW, curH, curW, curH, seq = 0)
+        val toDisplay = { x: Float, y: Float -> CoordinateMapper.toDisplay(x, y, frame) }
 
         return when (cmd.verb) {
             "click", "move" -> {
@@ -232,13 +250,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 dispatchSinglePath(path, durationMs = 280L)
             }
             "scroll" -> {
-                val (ax, ay) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
-                val vec = CoordinateMapper.computeNaturalScrollSwipe(ax, ay, cmd.dx, cmd.dy, physW, physH)
+                val vec = CoordinateMapper.scrollSwipeOnDisplay(cmd.x, cmd.y, cmd.dx, cmd.dy, frame)
                 val path = Path().apply {
                     moveTo(vec.startX, vec.startY)
                     lineTo(vec.endX, vec.endY)
                 }
-                path.offset(offsetX.toFloat(), offsetY.toFloat())
                 dispatchSinglePath(path, durationMs = vec.durationMs)
             }
             "stroke", "circle", "ellipse" -> {
@@ -258,6 +274,13 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Drag between two display points, without keeping them inside the active window like model commands are.
+     * Used over adb to check whether an app gesture can reach an XR window's own handle.
+     */
+    suspend fun dragOnDisplay(x1: Float, y1: Float, x2: Float, y2: Float): Boolean =
+        dispatchSinglePath(Path().apply { moveTo(x1, y1); lineTo(x2, y2) }, durationMs = 1000L)
+
     private suspend fun dispatchSinglePath(path: Path, durationMs: Long): Boolean {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
@@ -265,7 +288,19 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         return awaitGesture(gesture)
     }
 
-    private suspend fun awaitGesture(gesture: GestureDescription): Boolean =
+    /** Send a gesture with MiniSkydive's own controls hidden, so they cannot take a touch meant for the app below. */
+    private suspend fun awaitGesture(gesture: GestureDescription): Boolean {
+        overlayVisibilityHook?.invoke(false)
+        return try {
+            delay(60L)
+            sendGesture(gesture)
+        } finally {
+            overlayVisibilityHook?.invoke(true)
+        }
+    }
+
+    /** Dispatch a gesture and wait until Android reports it completed or cancelled. */
+    private suspend fun sendGesture(gesture: GestureDescription): Boolean =
         withTimeoutOrNull(2500L) {
             suspendCancellableCoroutine { cont ->
                 val accepted = dispatchGesture(
@@ -397,6 +432,10 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var activeInstance: MiniSkydiveAccessibilityService? = null
+
+        /** Test switch: capture only the active window on devices that are not XR. */
+        @Volatile
+        var forceWindowCapture = false
 
         @Volatile
         var overlayVisibilityHook: ((Boolean) -> Unit)? = null
