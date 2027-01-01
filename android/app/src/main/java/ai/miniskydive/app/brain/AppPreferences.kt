@@ -3,9 +3,12 @@ package ai.miniskydive.app.brain
 import android.content.Context
 import android.content.SharedPreferences
 
+private const val DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
+private const val DEFAULT_LLM_MODEL = "openai/gpt-6.1-terra"
+
 data class AgentSettings(
-    val llmBaseUrl: String = "https://api.openai.com/v1",
-    val llmModel: String = "gpt-4o",
+    val llmBaseUrl: String = DEFAULT_LLM_BASE_URL,
+    val llmModel: String = DEFAULT_LLM_MODEL,
     val llmApiKey: String = "",
     val asrMode: String = "local", // "local" (bundled offline SenseVoice) | "remote" (OpenAI-compatible ASR)
     val asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
@@ -21,8 +24,8 @@ class AppPreferences(context: Context) {
         context.applicationContext.getSharedPreferences("miniskydive_prefs", Context.MODE_PRIVATE)
 
     fun load(): AgentSettings = AgentSettings(
-        llmBaseUrl = sanitizeAsciiField(prefs.getString("llm_base_url", "https://api.openai.com/v1") ?: "https://api.openai.com/v1"),
-        llmModel = sanitizeAsciiField(prefs.getString("llm_model", "gpt-4o") ?: "gpt-4o"),
+        llmBaseUrl = sanitizeAsciiField(prefs.getString("llm_base_url", DEFAULT_LLM_BASE_URL) ?: DEFAULT_LLM_BASE_URL),
+        llmModel = sanitizeAsciiField(prefs.getString("llm_model", DEFAULT_LLM_MODEL) ?: DEFAULT_LLM_MODEL),
         llmApiKey = sanitizeAsciiField(prefs.getString("llm_api_key", "") ?: ""),
         asrMode = prefs.getString("asr_mode", "local") ?: "local",
         asrEndpoint = sanitizeAsciiField(

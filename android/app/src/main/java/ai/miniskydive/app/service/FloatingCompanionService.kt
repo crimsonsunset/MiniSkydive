@@ -8,6 +8,7 @@ import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TaskTrace
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.MainActivity
 import android.Manifest
@@ -126,6 +127,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 closeInputDrawer()
                 stopTts()
                 brain.interrupt("notification_stop")
+            }
+            ACTION_RUN_COMMAND -> {
+                if (!isRunningService) startCompanion()
+                if (intent.getBooleanExtra(EXTRA_FRESH, false)) brain.memory.clear()
+                brain.onUserUtterance(intent.getStringExtra(EXTRA_TEXT).orEmpty())
             }
             else -> {
                 if (!isRunningService) {
@@ -579,21 +585,27 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override suspend fun captureScreen(): ScreenSnapshot? {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return null
-        return svc.captureScreenSnapshot()
+        return svc.captureScreenSnapshot().also { trace.add("capture", ok = it != null) }
     }
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
+        trace.add("action", cmd.raw)
         return svc.performCommand(cmd, snapshot) { px, py ->
             inkView?.showTouchRipple(px, py)
-        }
+        }.also { trace.add("action_end", cmd.verb, it) }
     }
+
+    override fun onTaskStarted(goal: String) = trace.begin(goal, prefs.load().llmModel)
+
+    override fun onTaskFinished() = trace.finish()
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
         inkView?.applyOverlayCommand(cmd, snapshot)
     }
 
     override fun onAssistantSay(text: String) {
+        trace.add("say", text)
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
             speakAssistantReply(text)
@@ -674,6 +686,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onStateChanged(state: BrainState, detail: String) {
+        trace.add("state", state.name)
         mainHandler.post {
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
@@ -717,6 +730,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         private const val NOTIF_ID = 8790
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
+        const val ACTION_RUN_COMMAND = "ai.miniskydive.app.RUN_COMMAND"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_FRESH = "fresh"
+
+        val trace = TaskTrace()
 
         @Volatile
         var isRunningService: Boolean = false

@@ -43,6 +43,9 @@ cp "$SHERPA_AAR" "$SCRIPT_DIR/app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4
 if [ -x "$ROOT/.venv/bin/python" ]; then
   SILERO_ONNX="$("$ROOT/.venv/bin/python" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())')"
   cp "$SILERO_ONNX" "$SCRIPT_DIR/app/src/main/assets/models/silero_vad.onnx"
+  cp "$SILERO_ONNX" "$CACHE_DIR/silero_vad.onnx"
+elif [ -s "$CACHE_DIR/silero_vad.onnx" ]; then
+  cp "$CACHE_DIR/silero_vad.onnx" "$SCRIPT_DIR/app/src/main/assets/models/silero_vad.onnx"
 fi
 
 # Stage SenseVoice-Small int8 ONNX + tokens.txt
@@ -69,13 +72,21 @@ test -s "$SCRIPT_DIR/app/src/main/assets/models/sensevoice/tokens.txt"
 
 echo "==> Step 2/5: Ensuring Android V1/V2/V3 release signing keystore"
 KS_FILE="$SCRIPT_DIR/keystore/miniskydive-release.jks"
-if [ ! -s "$KS_FILE" ]; then
+# One key outside the repo signs builds from every worktree, so updates install without an uninstall.
+SHARED_KS="${SKYDIVE_ANDROID_KEYSTORE:-$HOME/.config/miniskydive/miniskydive-release.jks}"
+if [ -s "$SHARED_KS" ]; then
+  cp "$SHARED_KS" "$KS_FILE"
+elif [ ! -s "$KS_FILE" ]; then
   keytool -genkeypair -v \
     -keystore "$KS_FILE" \
     -alias miniskydive \
     -keyalg RSA -keysize 2048 -validity 10000 \
     -storepass miniskydive -keypass miniskydive \
     -dname "CN=MiniSkydive, OU=OpenSource, O=MiG-NJU, L=Nanjing, ST=Jiangsu, C=CN"
+fi
+if [ ! -s "$SHARED_KS" ]; then
+  mkdir -p "$(dirname "$SHARED_KS")"
+  (umask 077 && cp "$KS_FILE" "$SHARED_KS")
 fi
 
 echo "==> Step 3/5: Running Android JUnit test suite"
