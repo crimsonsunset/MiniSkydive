@@ -98,9 +98,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             onTranscript = { text, isPartial ->
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
+                    if (isPartial) {
+                        // Display only: the brain can act on partial text, which could run a half-heard command.
+                        showFloatingBubble("Hearing: $text", autoHideMs = 4500L)
+                        return@post
+                    }
                     stopTts()
                     showFloatingBubble("Heard: $text", autoHideMs = 4500L)
-                    brain.onUserUtterance(text, isPartial = isPartial)
+                    brain.onUserUtterance(text)
                 }
             },
             onStatusError = { err ->
