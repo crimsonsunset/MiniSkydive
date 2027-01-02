@@ -5,6 +5,7 @@ import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
+import ai.miniskydive.app.brain.GeminiLiveSession
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.PasswordGuard
 import ai.miniskydive.app.brain.ScreenSnapshot
@@ -59,6 +60,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private val transport = OpenAICompatibleClient()
     private lateinit var brain: SkydiveMobileBrain
     private lateinit var voiceController: VoiceInputController
+    private lateinit var liveSession: GeminiLiveSession
+    private lateinit var liveMicrophone: LiveMicrophone
+
+    /** The mode the running service uses. Changes when settings are saved, without a restart. */
+    private var isLiveMode = false
     private var microphoneForeground = false
 
     private lateinit var history: TranscriptHistory
@@ -137,6 +143,53 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 }
             }
         )
+        createLiveMode()
+    }
+
+    /** Build the Gemini Live session and its microphone. Neither does anything until live mode is turned on. */
+    private fun createLiveMode() {
+        liveSession = GeminiLiveSession(
+            bridge = this,
+            settingsProvider = { prefs.load() },
+            onStreamingChanged = { isStreaming -> showLiveStreaming(isStreaming) },
+            onHeard = { text ->
+                liveTranscript?.onFinal(text)
+                historyEntry = if (passwordGuard.maySaveSpeech()) history.begin(text) else null
+            },
+        )
+        liveMicrophone = LiveMicrophone(
+            context = this,
+            isReplyPlaying = { ttsSpeaking.get() },
+            onSpeechStart = { preRoll ->
+                mainHandler.post {
+                    // Speech after a pause can join the running request, so it must not count as a new, clean utterance.
+                    if (liveSession.willJoinCurrentRequest()) passwordGuard.check() else passwordGuard.onSpeechStart()
+                    historyEntry = null
+                    stopTts()
+                    if (brain.isRunning()) brain.interrupt("live_speech", silent = true)
+                    liveSession.onSpeechStart(preRoll)
+                }
+            },
+            onSpeechAudio = { pcm -> liveSession.onSpeechAudio(pcm) },
+            onSpeechEnd = { liveSession.onSpeechEnd() },
+            onError = { err -> mainHandler.post { showFloatingBubble(err, autoHideMs = 6000L) } },
+        )
+    }
+
+    /** Stop whichever mode is acting right now. */
+    private fun interruptTask(reason: String, silent: Boolean = false) {
+        liveSession.stop()
+        brain.interrupt(reason, silent)
+    }
+
+    /** Switch between screenshot mode and live mode after the setting changed. */
+    private fun applySelectedMode() {
+        val wantsLive = prefs.load().liveModeEnabled
+        if (wantsLive == isLiveMode) return
+        interruptTask("mode_switch", silent = true)
+        setVoiceLive(false)
+        isLiveMode = wantsLive
+        setVoiceLive(microphoneForeground)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -148,13 +201,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             ACTION_INTERRUPT_TASK -> {
                 closeInputDrawer()
                 stopTts()
-                brain.interrupt("notification_stop")
+                interruptTask("notification_stop")
             }
             ACTION_RUN_COMMAND -> {
                 if (!isRunningService) startCompanion()
                 if (intent.getBooleanExtra(EXTRA_FRESH, false)) brain.memory.clear()
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 if (text.isNotBlank()) {
+                    liveSession.stop()
                     historyEntry = if (passwordGuard.check()) null else history.begin(text)
                 }
                 brain.onUserUtterance(text)
@@ -162,9 +216,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             else -> {
                 if (!isRunningService) {
                     startCompanion()
-                } else if (!microphoneForeground && hasMicPermission()) {
-                    microphoneForeground = promoteToForeground()
-                    if (microphoneForeground) setVoiceLive(true)
+                } else {
+                    if (!microphoneForeground && hasMicPermission()) {
+                        microphoneForeground = promoteToForeground()
+                        if (microphoneForeground) setVoiceLive(true)
+                    }
+                    applySelectedMode()
                 }
             }
         }
@@ -190,7 +247,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         MiniSkydiveAccessibilityService.focusChangeHook = { passwordGuard.check() }
 
         isRunningService = true
-        if (microphoneForeground) voiceController.prewarmAsync()
+        isLiveMode = prefs.load().liveModeEnabled
+        if (microphoneForeground && !isLiveMode) voiceController.prewarmAsync()
         setVoiceLive(microphoneForeground)
     }
 
@@ -201,6 +259,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
+        liveMicrophone.release()
+        liveSession.shutdown()
         brain.shutdown()
         removeOverlayWindows()
         try {
@@ -217,6 +277,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
+        liveMicrophone.release()
+        liveSession.shutdown()
         brain.shutdown()
         removeOverlayWindows()
         try {
@@ -296,10 +358,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             return
         }
         brain.setLiveListening(enable)
-        if (enable) {
-            voiceController.start()
-        } else {
+        if (!enable) {
             voiceController.stop()
+            liveMicrophone.stop()
+            liveSession.disable()
+        } else if (isLiveMode) {
+            if (!brain.isRunning()) historyEntry = null
+            liveSession.start()
+            liveMicrophone.start()
+        } else {
+            voiceController.start()
         }
     }
 
@@ -384,9 +452,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             background = roundedBg("#2610B981", "#10B981", radiusDp = 18f * barScale, strokeDp = 1f)
             setOnClickListener {
                 stopTts()
-                if (brain.isRunning()) {
+                if (brain.isRunning() || liveSession.isRunning()) {
                     closeInputDrawer()
-                    brain.interrupt("capsule_badge_stop")
+                    interruptTask("capsule_badge_stop")
                     setVoiceLive(false)
                 } else if (brain.isLiveListening()) {
                     brain.interrupt("pause_toggle", silent = true)
@@ -410,7 +478,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             setOnClickListener {
                 closeInputDrawer()
                 stopTts()
-                brain.interrupt("floating_stop_btn")
+                interruptTask("floating_stop_btn")
             }
         }
         val stopLp = LinearLayout.LayoutParams(
@@ -550,6 +618,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             if (txt.isNotEmpty()) {
                 input.setText("")
                 closeInputDrawer()
+                // Typed commands always use the screenshot model, because Gemini Live only links the screen to speech.
+                liveSession.stop()
                 stopTts()
                 historyEntry = if (passwordGuard.check()) null else history.begin(txt)
                 brain.onUserUtterance(txt, isPartial = false)
@@ -799,7 +869,6 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onStateChanged(state: BrainState, detail: String) {
         trace.add("state", state.name)
         mainHandler.post {
-            val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
                 BrainState.LISTENING -> Triple("● Listening", "#10B981", "#10B981")
                 BrainState.WORKING -> Triple("● Working", "#38BDF8", "#38BDF8")
@@ -807,13 +876,27 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 BrainState.PAUSED -> Triple("● Paused", "#F59E0B", "#F59E0B")
                 BrainState.IDLE -> Triple("● Ready", "#94A3B8", "#64748B")
             }
-            badge.text = title
-            badge.setTextColor(Color.parseColor(fg))
-            badge.background = roundedBg("#240F172A", border, radiusDp = 18f * barScale, strokeDp = 1f)
-            stopButton?.visibility = if (state == BrainState.WORKING || state == BrainState.PLANNING) {
-                View.VISIBLE
-            } else {
-                View.GONE
+            showBadge(title, fg, border, canStop = state == BrainState.WORKING || state == BrainState.PLANNING)
+        }
+    }
+
+    /** Draws the status badge, and shows the Stop button while there is something to stop. */
+    private fun showBadge(title: String, textColor: String, borderColor: String, canStop: Boolean) {
+        val badge = statusBadge ?: return
+        badge.text = title
+        badge.setTextColor(Color.parseColor(textColor))
+        badge.background = roundedBg("#240F172A", borderColor, radiusDp = 18f * barScale, strokeDp = 1f)
+        stopButton?.visibility = if (canStop) View.VISIBLE else View.GONE
+    }
+
+    /** Red badge for exactly as long as voice or screen frames are being sent to Gemini. */
+    private fun showLiveStreaming(isStreaming: Boolean) {
+        if (isStreaming) {
+            mainHandler.post { showBadge("● Streaming", "#FB7185", "#E11D48", canStop = true) }
+        } else {
+            mainHandler.post {
+                if (brain.isRunning()) return@post
+                onStateChanged(if (brain.isLiveListening()) BrainState.LISTENING else BrainState.PAUSED, "")
             }
         }
     }

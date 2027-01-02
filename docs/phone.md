@@ -36,6 +36,14 @@ android/install_app.sh <adb-serial> --no-build   # reuse dist/MiniSkydive-Androi
    - **Windows App (`.exe`)**: Click **`⚙`** on the Floating Bar → select **`📱 Android Phone (ADB)`** → **Save & Apply**.
    - **CLI / Source**: Run `./start_phone.sh` (or `skydive-agent serve --target phone --live`) and open `http://127.0.0.1:8790/phone`.
 
+## Gemini Live mode (experimental)
+
+Turn on **Gemini Live mode** in the app, enter an OpenRouter key in that section, then tap **Save and start**. Turn it off the same way to return to screenshot mode. No rebuild is needed.
+
+- Your voice and the screen go to Gemini 4 Live from the moment you start talking until the request ends. The badge shows a red **Streaming** during that time. An idle connection may stay open, but no audio or screen is sent on it.
+- Say "stop", or tap **Stop**, to end the current request. Losing the connection also ends it.
+- Typed commands still use the model in the **Model** section, so that needs its own key.
+
 ## Features
 
 - **100% Bundled Offline Speech Engine**: Pre-packaged `SenseVoice-Small int8` + `Silero VAD` inside the `.apk` — works offline on all Android ROMs without Google Play Services or first-launch HuggingFace downloads.

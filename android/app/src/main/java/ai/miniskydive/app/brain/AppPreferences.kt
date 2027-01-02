@@ -19,6 +19,8 @@ data class AgentSettings(
     val earlyActionOnPartial: Boolean = true,
     val maxSteps: Int = 24,
     val assistantName: String = DEFAULT_ASSISTANT_NAME,
+    val liveModeEnabled: Boolean = false,
+    val liveApiKey: String = "",
 )
 
 class AppPreferences(context: Context) {
@@ -62,6 +64,8 @@ class AppPreferences(context: Context) {
         earlyActionOnPartial = prefs.getBoolean("early_action_on_partial", true),
         maxSteps = prefs.getInt("max_steps", 24),
         assistantName = cleanAssistantName(prefs.getString("assistant_name", "") ?: ""),
+        liveModeEnabled = prefs.getBoolean("live_mode_enabled", false),
+        liveApiKey = sanitizeAsciiField(prefs.getString("live_api_key", "") ?: ""),
     )
 
     /** Saves all settings. */
@@ -78,6 +82,8 @@ class AppPreferences(context: Context) {
             .putBoolean("early_action_on_partial", s.earlyActionOnPartial)
             .putInt("max_steps", s.maxSteps.coerceIn(2, 48))
             .putString("assistant_name", cleanAssistantName(s.assistantName))
+            .putBoolean("live_mode_enabled", s.liveModeEnabled)
+            .putString("live_api_key", sanitizeAsciiField(s.liveApiKey))
             .apply()
     }
 
