@@ -116,6 +116,7 @@ class SkydiveMobileBrain(
 
         // 0b. Pause mic listening (final ASR only); narrower than task stop.
         if (!isPartial && ActionParser.matchPauseListening(text)) {
+            liveListening.set(false)
             interrupt(reason = "voice_pause_listening", silent = true)
             bridge.onPauseListeningRequested()
             return null

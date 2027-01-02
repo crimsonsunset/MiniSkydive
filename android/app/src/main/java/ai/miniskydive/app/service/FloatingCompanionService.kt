@@ -831,8 +831,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.post { shutdownAndExit() }
     }
 
+    /** Tear down the mic on the main thread; live-listening is cleared synchronously in the brain first. */
     override fun onPauseListeningRequested() {
-        mainHandler.post { setVoiceLive(false) }
+        brain.setLiveListening(false)
+        if (Looper.myLooper() == mainHandler.looper) {
+            setVoiceLive(false)
+        } else {
+            mainHandler.post { setVoiceLive(false) }
+        }
     }
 
     /** The control bar is twice as big on glasses and tablets. On a phone that would not fit. */
