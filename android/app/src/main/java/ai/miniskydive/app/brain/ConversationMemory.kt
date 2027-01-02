@@ -21,7 +21,8 @@ data class ScreenSnapshot(
 )
 
 object MobilePrompts {
-    const val SYSTEM_PROMPT = """You are MiniSkydive, a real-time voice & vision Android phone agent ("You Speak, I Act").
+    /** Main instructions for the model, which calls itself [assistantName]. */
+    fun systemPrompt(assistantName: String): String = """You are $assistantName, a real-time voice & vision Android phone agent ("You Speak, I Act").
 You observe live Android phone screenshots in exact pixel coordinates `(0, 0)` top-left to `(W, H)` bottom-right.
 
 You operate in two modes sharing this conversation memory:
@@ -118,10 +119,11 @@ class ConversationMemory(
         }
     }
 
+    /** Builds the chat request: instructions, older summary, then recent turns with their newest screenshots. */
     @Synchronized
-    fun buildOpenAIMessages(): JSONArray {
+    fun buildOpenAIMessages(assistantName: String = DEFAULT_ASSISTANT_NAME): JSONArray {
         val arr = JSONArray()
-        arr.put(JSONObject().put("role", "system").put("content", MobilePrompts.SYSTEM_PROMPT))
+        arr.put(JSONObject().put("role", "system").put("content", MobilePrompts.systemPrompt(assistantName)))
 
         if (archivedSummaryLines.isNotEmpty()) {
             val summary = "[ARCHIVED PHONE MEMORY SUMMARY]\n" + archivedSummaryLines.joinToString("\n")

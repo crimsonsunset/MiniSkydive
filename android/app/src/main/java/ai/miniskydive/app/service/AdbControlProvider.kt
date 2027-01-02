@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
  * Setup and test access for `adb shell content read|write`. The manifest guards it with `android.permission.DUMP`,
  * which the adb shell holds and normal apps cannot request. Data travels over stdin so keys never reach argv or logs.
  *
- * - write `settings`: JSON with any of `base_url`, `model`, `api_key`, `tts`, `window_capture`
+ * - write `settings`: JSON with any of `base_url`, `model`, `api_key`, `name`, `tts`, `window_capture`
  * - write `command`: the text to run, or nothing to only start the companion. `?fresh=1` clears the conversation first
  * - write `drag`: `x1 y1 x2 y2` in display pixels, sent as an app gesture. The result goes to logcat
  * - read `trace`: timing of the latest task as JSON
@@ -68,6 +68,7 @@ class AdbControlProvider : ContentProvider() {
                 llmModel = fields.optString("model", current.llmModel),
                 llmApiKey = fields.optString("api_key", current.llmApiKey),
                 ttsEnabled = fields.optBoolean("tts", current.ttsEnabled),
+                assistantName = fields.optString("name", current.assistantName),
             )
         )
         if (fields.has("window_capture")) {

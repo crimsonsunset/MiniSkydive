@@ -6,10 +6,13 @@ import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.OpenAICompatibleClient
+import ai.miniskydive.app.brain.PasswordGuard
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
 import ai.miniskydive.app.brain.TaskTrace
+import ai.miniskydive.app.brain.TranscriptHistory
 import ai.miniskydive.app.ui.InkOverlayView
+import ai.miniskydive.app.ui.LiveTranscriptOverlay
 import ai.miniskydive.app.ui.MainActivity
 import android.Manifest
 import android.app.Notification
@@ -37,11 +40,13 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -56,13 +61,26 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private lateinit var voiceController: VoiceInputController
     private var microphoneForeground = false
 
+    private lateinit var history: TranscriptHistory
+    private val passwordGuard = PasswordGuard(isPasswordFocused = PasswordFieldDetector::isPasswordFocused)
+
+    /** The saved request that new actions belong to, or null when it was not saved. */
+    @Volatile
+    private var historyEntry: TranscriptHistory.Entry? = null
+    private var liveTranscript: LiveTranscriptOverlay? = null
+    private var overlayHideCount = 0
+
     private var inkView: InkOverlayView? = null
+
+    /** Root of the see-through window that holds [inkView] and the live transcript. */
+    private var inkLayer: View? = null
     private var rootContainer: LinearLayout? = null
     private var rootParams: WindowManager.LayoutParams? = null
     private var bubbleCard: TextView? = null
     private var statusBadge: TextView? = null
     private var stopButton: TextView? = null
     private var ttsToggleBtn: TextView? = null
+    private var controlBar: View? = null
     private var inputDrawer: LinearLayout? = null
     private var promptInput: EditText? = null
     private var hideBubbleRunnable: Runnable? = null
@@ -77,6 +95,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         prefs = AppPreferences(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
+        history = TranscriptHistory.get(this)
         initTtsEngine()
         brain = SkydiveMobileBrain(
             bridge = this,
@@ -91,6 +110,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             onSpeechStart = {
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
+                    passwordGuard.onSpeechStart()
+                    liveTranscript?.onSpeechStart()
                     stopTts()
                     brain.onVoiceSpeechDetected()
                 }
@@ -100,11 +121,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                     if (!isRunningService || !brain.isLiveListening()) return@post
                     if (isPartial) {
                         // Display only: the brain can act on partial text, which could run a half-heard command.
-                        showFloatingBubble("Hearing: $text", autoHideMs = 4500L)
+                        liveTranscript?.onPartial(text)
                         return@post
                     }
                     stopTts()
-                    showFloatingBubble("Heard: $text", autoHideMs = 4500L)
+                    liveTranscript?.onFinal(text)
+                    historyEntry = if (passwordGuard.maySaveSpeech()) history.begin(text) else null
                     brain.onUserUtterance(text)
                 }
             },
@@ -131,7 +153,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             ACTION_RUN_COMMAND -> {
                 if (!isRunningService) startCompanion()
                 if (intent.getBooleanExtra(EXTRA_FRESH, false)) brain.memory.clear()
-                brain.onUserUtterance(intent.getStringExtra(EXTRA_TEXT).orEmpty())
+                val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                if (text.isNotBlank()) {
+                    historyEntry = if (passwordGuard.check()) null else history.begin(text)
+                }
+                brain.onUserUtterance(text)
             }
             else -> {
                 if (!isRunningService) {
@@ -153,11 +179,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         MiniSkydiveAccessibilityService.overlayVisibilityHook = { visible ->
             mainHandler.post {
-                val vis = if (visible) View.VISIBLE else View.INVISIBLE
-                rootContainer?.visibility = vis
-                inkView?.visibility = vis
+                // Count, because a cancelled capture can ask to show again while the next one still needs them hidden.
+                overlayHideCount = (overlayHideCount + if (visible) -1 else 1).coerceAtLeast(0)
+                // Alpha, not visibility: hiding a window goes through the window manager and can miss the screenshot.
+                val alpha = if (overlayHideCount == 0) 1f else 0f
+                rootContainer?.alpha = alpha
+                inkLayer?.alpha = alpha
             }
         }
+        MiniSkydiveAccessibilityService.focusChangeHook = { passwordGuard.check() }
 
         isRunningService = true
         if (microphoneForeground) voiceController.prewarmAsync()
@@ -167,6 +197,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun shutdownAndExit() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.focusChangeHook = null
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
@@ -182,6 +213,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onDestroy() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.focusChangeHook = null
         mainHandler.removeCallbacksAndMessages(null)
         shutdownTts()
         voiceController.release()
@@ -201,7 +233,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "MiniSkydive voice assistant",
+            "${getString(R.string.app_name)} voice assistant",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -256,11 +288,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun setVoiceLive(enable: Boolean) {
         if (enable && !hasMicPermission()) {
             brain.setLiveListening(false)
-            showFloatingBubble("Allow microphone access in the MiniSkydive app first", autoHideMs = 5000L)
+            showFloatingBubble("Allow microphone access in the app first", autoHideMs = 5000L)
             return
         }
         if (enable && !microphoneForeground) {
-            showFloatingBubble("Open MiniSkydive and tap Save and start to turn on voice", autoHideMs = 5000L)
+            showFloatingBubble("Open the app and tap Save and start to turn on voice", autoHideMs = 5000L)
             return
         }
         brain.setLiveListening(enable)
@@ -284,8 +316,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        windowManager.addView(ink, inkLp)
+        val transcript = LiveTranscriptOverlay(this)
+        val layer = transcript.wrap(ink)
+        windowManager.addView(layer, inkLp)
         inkView = ink
+        inkLayer = layer
+        liveTranscript = transcript
 
         val container = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
@@ -332,20 +368,20 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         container.addView(drawer, drawerLp)
         inputDrawer = drawer
 
-        val capsule = LinearLayout(this).apply {
+        val capsule = DraggableBar(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = roundedBg("#F00F172A", "#6366F1", radiusDp = 28f, strokeDp = 1.4f)
+            setPadding(barDp(10), barDp(7), barDp(10), barDp(7))
+            background = roundedBg("#F00F172A", "#6366F1", radiusDp = 28f * barScale, strokeDp = 1.4f)
         }
 
         val badge = TextView(this).apply {
             text = "● Listening"
             setTextColor(Color.parseColor("#10B981"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedBg("#2610B981", "#10B981", radiusDp = 18f, strokeDp = 1f)
+            setPadding(barDp(10), barDp(5), barDp(10), barDp(5))
+            background = roundedBg("#2610B981", "#10B981", radiusDp = 18f * barScale, strokeDp = 1f)
             setOnClickListener {
                 stopTts()
                 if (brain.isRunning()) {
@@ -367,10 +403,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             text = "■ Stop"
             visibility = View.GONE
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedBg("#E11D48", "#FB7185", radiusDp = 16f, strokeDp = 1f)
+            setPadding(barDp(10), barDp(5), barDp(10), barDp(5))
+            background = roundedBg("#E11D48", "#FB7185", radiusDp = 16f * barScale, strokeDp = 1f)
             setOnClickListener {
                 closeInputDrawer()
                 stopTts()
@@ -380,11 +416,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val stopLp = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = dp(6) }
+        ).apply { leftMargin = barDp(6) }
         capsule.addView(stopBtn, stopLp)
         stopButton = stopBtn
 
-        val ttsBtn = pillIconButton(if (prefs.load().ttsEnabled) "🔊" else "🔇") {
+        val ttsBtn = pillIconButton(if (prefs.load().ttsEnabled) "🔊" else "🔇", barScale) {
             val cur = prefs.load()
             val next = !cur.ttsEnabled
             prefs.save(cur.copy(ttsEnabled = next))
@@ -393,10 +429,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             showFloatingBubble(if (next) "Spoken replies on" else "Spoken replies off", autoHideMs = 2500L)
         }
         ttsToggleBtn = ttsBtn
-        val kbdBtn = pillIconButton("⌨") {
+        val pinBtn = pillIconButton("📌", barScale) {}
+        stylePinButton(pinBtn, prefs.isBarPinned)
+        pinBtn.setOnClickListener {
+            val isPinned = !prefs.isBarPinned
+            prefs.isBarPinned = isPinned
+            stylePinButton(pinBtn, isPinned)
+            showFloatingBubble(if (isPinned) "Bar pinned here" else "Bar unpinned. Drag it anywhere", autoHideMs = 2500L)
+        }
+        val kbdBtn = pillIconButton("⌨", barScale) {
             toggleInputDrawer()
         }
-        val setBtn = pillIconButton("⚙") {
+        val setBtn = pillIconButton("⚙", barScale) {
             closeInputDrawer()
             val i = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -406,16 +450,17 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val closeBtn = TextView(this).apply {
             text = "✕"
             setTextColor(Color.parseColor("#FDA4AF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * barScale)
             paint.isFakeBoldText = true
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f, strokeDp = 1f)
+            setPadding(barDp(9), barDp(5), barDp(9), barDp(5))
+            background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f * barScale, strokeDp = 1f)
             setOnClickListener { shutdownAndExit() }
         }
-        capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
-        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-        capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-        capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
+        capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(6) })
+        capsule.addView(pinBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
+        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
+        capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
+        capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -425,15 +470,61 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = dp(46)
+            val (savedX, savedY) = prefs.barPosition ?: (0 to dp(46))
+            x = savedX
+            y = savedY
         }
 
-        enableCapsuleDrag(capsule, container, lp)
-        container.addView(capsule)
+        // Without its own width the bar would be cut to the width of the bubble.
+        container.addView(
+            capsule,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
         windowManager.addView(container, lp)
         rootContainer = container
         rootParams = lp
+        controlBar = capsule
+
+        // Posted, because a new layout cannot be requested during a layout pass.
+        val onLayout = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            val isResized = r - l != oldR - oldL || b - t != oldB - oldT
+            if (isResized) mainHandler.post { moveBar(lp.x, lp.y) }
+        }
+        layer.addOnLayoutChangeListener(onLayout)
+        container.addOnLayoutChangeListener(onLayout)
+    }
+
+    /** Moves the control bar, keeps it on the screen and keeps the transcript next to it. */
+    private fun moveBar(x: Int, y: Int) {
+        val container = rootContainer ?: return
+        val lp = rootParams ?: return
+        val layer = inkLayer ?: return
+        val bar = controlBar ?: return
+        if (layer.height == 0 || bar.height == 0) return
+        val maxX = ((layer.width - bar.width) / 2).coerceAtLeast(0)
+        val newX = x.coerceIn(-maxX, maxX)
+        val newY = y.coerceIn(dp(12), (layer.height - bar.height).coerceAtLeast(dp(12)))
+        if (newX != lp.x || newY != lp.y) {
+            lp.x = newX
+            lp.y = newY
+            try {
+                windowManager.updateViewLayout(container, lp)
+            } catch (_: Exception) {
+            }
+        }
+        // The window also holds the reply bubble and the text box, so the transcript goes above those too.
+        val top = (layer.height - newY - container.height).coerceAtLeast(0)
+        liveTranscript?.placeNextTo(top, top + container.height, newX)
+    }
+
+    /** Shows whether the control bar is pinned. */
+    private fun stylePinButton(button: TextView, isPinned: Boolean) {
+        button.background = if (isPinned) {
+            roundedBg("#4F46E5", "#A5B4FC", radiusDp = 15f * barScale, strokeDp = 1f)
+        } else {
+            roundedBg("#1E293B", "#475569", radiusDp = 15f * barScale, strokeDp = 1f)
+        }
+        button.contentDescription = if (isPinned) "Unpin the bar" else "Pin the bar"
     }
 
     private fun buildTextInputDrawer(): LinearLayout {
@@ -460,6 +551,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 input.setText("")
                 closeInputDrawer()
                 stopTts()
+                historyEntry = if (passwordGuard.check()) null else history.begin(txt)
                 brain.onUserUtterance(txt, isPartial = false)
             }
         }
@@ -504,53 +596,55 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
     }
 
-    private fun enableCapsuleDrag(handle: View, container: View, lp: WindowManager.LayoutParams) {
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
-        var dragging = false
+    /** Control bar that can be dragged from anywhere, buttons included, unless it is pinned. */
+    private inner class DraggableBar(context: Context) : LinearLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var startX = 0
+        private var startY = 0
+        private var touchX = 0f
+        private var touchY = 0f
+        private var isDragging = false
 
-        handle.setOnTouchListener { _, ev ->
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = track(ev)
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            track(ev)
+            return true
+        }
+
+        /** Follows the finger and returns whether this is a drag. */
+        private fun track(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = lp.x
-                    startY = lp.y
+                    startX = rootParams?.x ?: 0
+                    startY = rootParams?.y ?: 0
                     touchX = ev.rawX
                     touchY = ev.rawY
-                    dragging = false
-                    false
+                    isDragging = false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - touchX).toInt()
                     val dy = (touchY - ev.rawY).toInt()
-                    if (!dragging && (abs(dx) > dp(6) || abs(dy) > dp(6))) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        lp.x = startX + dx
-                        lp.y = (startY + dy).coerceAtLeast(dp(12))
-                        try {
-                            windowManager.updateViewLayout(container, lp)
-                        } catch (_: Exception) {
-                        }
-                        true
-                    } else {
-                        false
-                    }
+                    if (!isDragging && !prefs.isBarPinned) isDragging = abs(dx) > slop || abs(dy) > slop
+                    if (isDragging) moveBar(startX + dx, startY + dy)
                 }
-                else -> dragging
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) rootParams?.let { prefs.barPosition = it.x to it.y }
+                    isDragging = false
+                }
             }
+            return isDragging
         }
     }
 
-    private fun pillIconButton(label: String, onClick: () -> Unit): TextView =
+    /** Small rounded button. Pass [barScale] as [scale] for buttons on the control bar. */
+    private fun pillIconButton(label: String, scale: Float = 1f, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
             setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = roundedBg("#1E293B", "#475569", radiusDp = 15f, strokeDp = 1f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale)
+            setPadding(dp(9 * scale), dp(5 * scale), dp(9 * scale), dp(5 * scale))
+            background = roundedBg("#1E293B", "#475569", radiusDp = 15f * scale, strokeDp = 1f)
             setOnClickListener { onClick() }
         }
 
@@ -562,12 +656,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         rootContainer = null
-        inkView?.let {
+        controlBar = null
+        liveTranscript?.release()
+        liveTranscript = null
+        inkLayer?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {
             }
         }
+        inkLayer = null
         inkView = null
     }
 
@@ -591,9 +689,19 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
         trace.add("action", cmd.raw)
-        return svc.performCommand(cmd, snapshot) { px, py ->
-            inkView?.showTouchRipple(px, py)
-        }.also { trace.add("action_end", cmd.verb, it) }
+        val entry = historyEntry
+        val description = TranscriptHistory.describe(cmd, hideText = passwordGuard.check())
+        val isDone = try {
+            svc.performCommand(cmd, snapshot) { px, py ->
+                inkView?.showTouchRipple(px, py)
+            }
+        } catch (e: CancellationException) {
+            history.addAction(entry, "$description (interrupted)")
+            throw e
+        }
+        trace.add("action_end", cmd.verb, isDone)
+        history.addAction(entry, if (isDone) description else "Failed: $description")
+        return isDone
     }
 
     override fun onTaskStarted(goal: String) = trace.begin(goal, prefs.load().llmModel)
@@ -601,12 +709,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onTaskFinished() = trace.finish()
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
+        history.addAction(historyEntry, TranscriptHistory.describe(cmd))
         val current = snapshot?.let { MiniSkydiveAccessibilityService.activeInstance?.atCurrentPosition(it) ?: it }
         inkView?.applyOverlayCommand(cmd, current)
     }
 
     override fun onAssistantSay(text: String) {
         trace.add("say", text)
+        history.addAction(historyEntry, "Said: $text")
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
             speakAssistantReply(text)
@@ -699,7 +809,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
             badge.text = title
             badge.setTextColor(Color.parseColor(fg))
-            badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
+            badge.background = roundedBg("#240F172A", border, radiusDp = 18f * barScale, strokeDp = 1f)
             stopButton?.visibility = if (state == BrainState.WORKING || state == BrainState.PLANNING) {
                 View.VISIBLE
             } else {
@@ -715,8 +825,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.post { shutdownAndExit() }
     }
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+    /** The control bar is twice as big on glasses and tablets. On a phone that would not fit. */
+    private val barScale: Float
+        get() = if (resources.configuration.smallestScreenWidthDp >= 600) 2f else 1f
+
+    /** Converts a control bar size to pixels. */
+    private fun barDp(v: Int): Int = dp(v * barScale)
+
+    private fun dp(v: Int): Int = dp(v.toFloat())
+
+    /** Converts dp to pixels. */
+    private fun dp(v: Float): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
     private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Float, strokeDp: Float): GradientDrawable =
         GradientDrawable().apply {
@@ -737,7 +857,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         val trace = TaskTrace()
 
+        /** Called on the main thread when the companion starts or stops. */
+        var runningChangeHook: (() -> Unit)? = null
+
         @Volatile
         var isRunningService: Boolean = false
+            private set(value) {
+                field = value
+                runningChangeHook?.invoke()
+            }
     }
 }

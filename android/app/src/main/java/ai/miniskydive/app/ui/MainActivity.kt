@@ -41,7 +41,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayStatusLabel: TextView
     private lateinit var micStatusLabel: TextView
     private var restrictedTipView: View? = null
-    private var headerStopBtn: TextView? = null
+    private lateinit var headerToggleBtn: TextView
+    private lateinit var titleLabel: TextView
+    private lateinit var assistantNameField: EditText
 
     private lateinit var llmUrlField: EditText
     private lateinit var llmModelField: EditText
@@ -68,6 +70,26 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionBadges()
     }
 
+    override fun onStart() {
+        super.onStart()
+        FloatingCompanionService.runningChangeHook = { refreshHeader() }
+        refreshHeader()
+    }
+
+    override fun onStop() {
+        FloatingCompanionService.runningChangeHook = null
+        super.onStop()
+    }
+
+    /** Shows the assistant name, and Stop while it is running or Start while it is not. */
+    private fun refreshHeader() {
+        val isRunning = FloatingCompanionService.isRunningService
+        titleLabel.text = prefs.load().assistantName
+        headerToggleBtn.text = if (isRunning) "■ Stop" else "▶ Start"
+        headerToggleBtn.background =
+            if (isRunning) cardDrawable("#E11D48", "#FB7185", 12f) else cardDrawable("#059669", "#34D399", 12f)
+    }
+
     private fun buildRootLayout(): View {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0B0F19"))
@@ -90,37 +112,35 @@ class MainActivity : AppCompatActivity() {
             rightMargin = dp(12)
         })
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleCol.addView(TextView(this).apply {
-            text = "MiniSkydive"
+        titleLabel = TextView(this).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             paint.isFakeBoldText = true
-        })
+        }
+        titleCol.addView(titleLabel)
         titleCol.addView(TextView(this).apply {
             text = "You Speak, I Act"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         })
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val topStop = TextView(this).apply {
-            text = "Stop"
-            visibility = if (FloatingCompanionService.isRunningService) View.VISIBLE else View.GONE
+        headerToggleBtn = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             paint.isFakeBoldText = true
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            background = cardDrawable("#E11D48", "#FB7185", 12f)
-            setOnClickListener { stopCompanionService() }
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            setOnClickListener {
+                if (FloatingCompanionService.isRunningService) stopCompanionService() else saveAndLaunchCompanion()
+            }
         }
-        headerStopBtn = topStop
-        headerRow.addView(topStop)
+        headerRow.addView(headerToggleBtn)
         root.addView(headerRow)
 
         // 1. Permissions Card
         val permCard = sectionCard("Permissions")
         accStatusLabel = statusTag()
         permCard.addView(
-            permissionRow("Accessibility service", "Lets MiniSkydive see the screen and tap for you", accStatusLabel, "Turn on") {
+            permissionRow("Accessibility service", "Lets the assistant see the screen and tap for you", accStatusLabel, "Turn on") {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         )
@@ -160,6 +180,13 @@ class MainActivity : AppCompatActivity() {
             }
         )
         root.addView(permCard, cardParams())
+
+        val assistantCard = sectionCard("Assistant")
+        assistantNameField = inputBox("Assistant name").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        }
+        assistantCard.addView(labeledInputRow("Name", assistantNameField))
+        root.addView(assistantCard, cardParams())
 
         // 2. Vision LLM Config Card
         val llmCard = sectionCard("Model")
@@ -222,6 +249,12 @@ class MainActivity : AppCompatActivity() {
         ttsCard.addView(ttsEnabledCheck)
         root.addView(ttsCard, cardParams())
 
+        val historyCard = sectionCard("History")
+        historyCard.addView(primaryButton("Show what was heard and done", "#1E293B", "#475569") {
+            startActivity(Intent(this, HistoryActivity::class.java))
+        })
+        root.addView(historyCard, cardParams())
+
         // 4. Launch / Stop Buttons
         val launchBtn = primaryButton("Save and start", "#4F46E5", "#06B6D4") {
             saveAndLaunchCompanion()
@@ -241,6 +274,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun populateFromPrefs(s: AgentSettings) {
+        assistantNameField.setText(s.assistantName)
         llmUrlField.setText(s.llmBaseUrl)
         llmModelField.setText(s.llmModel)
         llmKeyField.setText(s.llmApiKey)
@@ -257,7 +291,9 @@ class MainActivity : AppCompatActivity() {
         ttsEnabledCheck.isChecked = s.ttsEnabled
     }
 
-    private fun collectSettings(): AgentSettings = AgentSettings(
+    /** Reads the form. Settings without a field keep their saved value. */
+    private fun collectSettings(): AgentSettings = prefs.load().copy(
+        assistantName = AppPreferences.cleanAssistantName(assistantNameField.text?.toString().orEmpty()),
         llmBaseUrl = AppPreferences.sanitizeAsciiField(llmUrlField.text?.toString().orEmpty()),
         llmModel = AppPreferences.sanitizeAsciiField(llmModelField.text?.toString().orEmpty()),
         llmApiKey = AppPreferences.sanitizeAsciiField(llmKeyField.text?.toString().orEmpty()),
@@ -271,6 +307,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveAndLaunchCompanion() {
         val settings = collectSettings()
         prefs.save(settings)
+        refreshHeader()
 
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Turn on Display over other apps first", Toast.LENGTH_LONG).show()
@@ -278,15 +315,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!isAccessibilityEnabled()) {
-            Toast.makeText(this, "Saved. Now turn on the MiniSkydive accessibility service", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Saved. Now turn on the accessibility service", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
 
         val svcIntent = Intent(this, FloatingCompanionService::class.java)
         ContextCompat.startForegroundService(this, svcIntent)
-        headerStopBtn?.visibility = View.VISIBLE
-        Toast.makeText(this, "MiniSkydive is running. Tap ✕ on the floating controls to exit", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "${settings.assistantName} is running. Tap ✕ on the floating controls to exit", Toast.LENGTH_LONG).show()
     }
 
     private fun stopCompanionService() {
@@ -299,8 +335,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         stopService(Intent(this, FloatingCompanionService::class.java))
-        headerStopBtn?.visibility = View.GONE
-        Toast.makeText(this, "MiniSkydive stopped", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "${prefs.load().assistantName} stopped", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshPermissionBadges() {
@@ -310,7 +345,6 @@ class MainActivity : AppCompatActivity() {
         setBadgeState(overlayStatusLabel, Settings.canDrawOverlays(this))
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         setBadgeState(micStatusLabel, micOk)
-        headerStopBtn?.visibility = if (FloatingCompanionService.isRunningService) View.VISIBLE else View.GONE
     }
 
     private fun isAccessibilityEnabled(): Boolean {

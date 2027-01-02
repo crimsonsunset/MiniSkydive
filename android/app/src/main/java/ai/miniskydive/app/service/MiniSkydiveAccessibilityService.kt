@@ -29,6 +29,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -51,7 +52,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Event stream unused; MiniSkydive operates on explicit voice/text tasks
+        // Only focus and window changes arrive here; see accessibility_service_config.xml.
+        focusChangeHook?.invoke()
     }
 
     override fun onInterrupt() {}
@@ -136,7 +138,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     private suspend fun captureDisplay(): Capture? {
         overlayVisibilityHook?.invoke(false)
         return try {
-            delay(28L)
+            // The hook posts to the main thread. Then the windows need a frame to hide and a few more to leave the screen.
+            withContext(Dispatchers.Main) { repeat(OVERLAY_HIDE_FRAMES) { awaitFrame() } }
             requestScreenshot { takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, it) }?.let { Capture(it) }
         } finally {
             overlayVisibilityHook?.invoke(true)
@@ -447,6 +450,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val NO_WINDOW = -1
+        private const val OVERLAY_HIDE_FRAMES = 6
 
         @Volatile
         var activeInstance: MiniSkydiveAccessibilityService? = null
@@ -457,6 +461,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
 
         @Volatile
         var overlayVisibilityHook: ((Boolean) -> Unit)? = null
+
+        @Volatile
+        var focusChangeHook: (() -> Unit)? = null
 
         private val APP_PACKAGES: Map<String, List<String>> = mapOf(
             "微信" to listOf("com.tencent.mm"),
