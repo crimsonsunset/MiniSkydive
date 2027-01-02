@@ -185,7 +185,7 @@ class SkydiveMobileBrain(
     private suspend fun runClosedLoop(goal: String, myGen: Long) {
         val settings = settingsProvider()
         if (settings.llmBaseUrl.isBlank()) {
-            bridge.onAssistantSay("Add the model Base URL and API key in Gala first")
+            bridge.onAssistantSay("Add the model Base URL and API key in the app first")
             bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Model not set up")
             return
         }
@@ -207,7 +207,7 @@ class SkydiveMobileBrain(
             val rawSnap = bridge.captureScreen()
             if (runGeneration.get() != myGen || isShutdown.get()) return
             if (rawSnap == null) {
-                bridge.onAssistantSay("I can't see the screen. Turn on the Gala accessibility service first")
+                bridge.onAssistantSay("I can't see the screen. Turn on the accessibility service first")
                 bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Accessibility access needed")
                 return
             }
@@ -224,7 +224,7 @@ class SkydiveMobileBrain(
                 actionNote = describeLastAction(lastActionWorked, isScreenUnchanged),
             )
             memory.appendUser(userTurnPrompt, promptSnap)
-            val messages = memory.buildOpenAIMessages()
+            val messages = memory.buildOpenAIMessages(settings.assistantName)
 
             val lineParser = LineActionParser()
             val parsedCommands = mutableListOf<ActionCommand>()
@@ -440,7 +440,7 @@ class SkydiveMobileBrain(
                     "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}"
 
                 memory.appendUser(reflectPrompt, verifyAnnotated)
-                val reflectMessages = memory.buildOpenAIMessages()
+                val reflectMessages = memory.buildOpenAIMessages(settings.assistantName)
                 val decision = withContext(ioDispatcher) {
                     transport.reflectLowThinking(settings, reflectMessages)
                 }

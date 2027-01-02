@@ -17,13 +17,13 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * Panel at the top of the screen with everything heard so far, newest words always visible. It never takes focus, and
+ * Panel next to the control bar with everything heard so far, newest words always visible. It never takes focus, and
  * every touch goes through to the app below. Use from the main thread.
  */
 class LiveTranscriptOverlay(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private val transcript = LiveTranscript()
-    private val maxPanelHeight = context.resources.displayMetrics.heightPixels / 2
+    private var maxPanelHeight = context.resources.displayMetrics.heightPixels / 2
     private val hide = Runnable {
         transcript.reset()
         panel.visibility = View.GONE
@@ -64,10 +64,27 @@ class LiveTranscriptOverlay(private val context: Context) {
         val params = FrameLayout.LayoutParams(
             width,
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         )
-        params.topMargin = dp(28)
         addView(panel, params)
+    }
+
+    /**
+     * Put the panel right above the control bar, or below it when the bar is in the top third of the screen. All values
+     * are pixels inside the wrapped view. [barOffsetX] is how far the bar is from the horizontal center.
+     */
+    fun placeNextTo(barTop: Int, barBottom: Int, barOffsetX: Int) {
+        val layer = panel.parent as? View ?: return
+        val params = panel.layoutParams as FrameLayout.LayoutParams
+        val isAbove = barTop > layer.height / 3
+        val space = if (isAbove) barTop else layer.height - barBottom
+        maxPanelHeight = (space - dp(GAP_DP) * 2).coerceIn(dp(40), maxOf(dp(40), layer.height / 2))
+        params.gravity = Gravity.CENTER_HORIZONTAL or if (isAbove) Gravity.BOTTOM else Gravity.TOP
+        params.bottomMargin = if (isAbove) layer.height - barTop + dp(GAP_DP) else 0
+        params.topMargin = if (isAbove) 0 else barBottom + dp(GAP_DP)
+        val maxOffset = ((layer.width - params.width) / 2).coerceAtLeast(0)
+        panel.translationX = barOffsetX.coerceIn(-maxOffset, maxOffset).toFloat()
+        panel.layoutParams = params
     }
 
     /** Stop the hide timer. The window belongs to the caller. */
@@ -104,6 +121,8 @@ class LiveTranscriptOverlay(private val context: Context) {
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val GAP_DP = 8
+
         /** On-device speech gives no text for 8 s or more of nonstop talking, so wait longer than that. */
         private const val SPEAKING_HIDE_MS = 15_000L
         private const val DONE_HIDE_MS = 9_000L

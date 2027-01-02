@@ -40,6 +40,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -79,6 +80,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private var statusBadge: TextView? = null
     private var stopButton: TextView? = null
     private var ttsToggleBtn: TextView? = null
+    private var controlBar: View? = null
     private var inputDrawer: LinearLayout? = null
     private var promptInput: EditText? = null
     private var hideBubbleRunnable: Runnable? = null
@@ -231,7 +233,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Gala voice assistant",
+            "${getString(R.string.app_name)} voice assistant",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -286,11 +288,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun setVoiceLive(enable: Boolean) {
         if (enable && !hasMicPermission()) {
             brain.setLiveListening(false)
-            showFloatingBubble("Allow microphone access in the Gala app first", autoHideMs = 5000L)
+            showFloatingBubble("Allow microphone access in the app first", autoHideMs = 5000L)
             return
         }
         if (enable && !microphoneForeground) {
-            showFloatingBubble("Open Gala and tap Save and start to turn on voice", autoHideMs = 5000L)
+            showFloatingBubble("Open the app and tap Save and start to turn on voice", autoHideMs = 5000L)
             return
         }
         brain.setLiveListening(enable)
@@ -366,7 +368,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         container.addView(drawer, drawerLp)
         inputDrawer = drawer
 
-        val capsule = LinearLayout(this).apply {
+        val capsule = DraggableBar(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(barDp(10), barDp(7), barDp(10), barDp(7))
@@ -427,6 +429,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             showFloatingBubble(if (next) "Spoken replies on" else "Spoken replies off", autoHideMs = 2500L)
         }
         ttsToggleBtn = ttsBtn
+        val pinBtn = pillIconButton("📌", barScale) {}
+        stylePinButton(pinBtn, prefs.isBarPinned)
+        pinBtn.setOnClickListener {
+            val isPinned = !prefs.isBarPinned
+            prefs.isBarPinned = isPinned
+            stylePinButton(pinBtn, isPinned)
+            showFloatingBubble(if (isPinned) "Bar pinned here" else "Bar unpinned. Drag it anywhere", autoHideMs = 2500L)
+        }
         val kbdBtn = pillIconButton("⌨", barScale) {
             toggleInputDrawer()
         }
@@ -447,6 +457,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             setOnClickListener { shutdownAndExit() }
         }
         capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(6) })
+        capsule.addView(pinBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
         capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
         capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
         capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = barDp(5) })
@@ -459,15 +470,61 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = dp(46)
+            val (savedX, savedY) = prefs.barPosition ?: (0 to dp(46))
+            x = savedX
+            y = savedY
         }
 
-        enableCapsuleDrag(capsule, container, lp)
-        container.addView(capsule)
+        // Without its own width the bar would be cut to the width of the bubble.
+        container.addView(
+            capsule,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
         windowManager.addView(container, lp)
         rootContainer = container
         rootParams = lp
+        controlBar = capsule
+
+        // Posted, because a new layout cannot be requested during a layout pass.
+        val onLayout = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            val isResized = r - l != oldR - oldL || b - t != oldB - oldT
+            if (isResized) mainHandler.post { moveBar(lp.x, lp.y) }
+        }
+        layer.addOnLayoutChangeListener(onLayout)
+        container.addOnLayoutChangeListener(onLayout)
+    }
+
+    /** Moves the control bar, keeps it on the screen and keeps the transcript next to it. */
+    private fun moveBar(x: Int, y: Int) {
+        val container = rootContainer ?: return
+        val lp = rootParams ?: return
+        val layer = inkLayer ?: return
+        val bar = controlBar ?: return
+        if (layer.height == 0 || bar.height == 0) return
+        val maxX = ((layer.width - bar.width) / 2).coerceAtLeast(0)
+        val newX = x.coerceIn(-maxX, maxX)
+        val newY = y.coerceIn(dp(12), (layer.height - bar.height).coerceAtLeast(dp(12)))
+        if (newX != lp.x || newY != lp.y) {
+            lp.x = newX
+            lp.y = newY
+            try {
+                windowManager.updateViewLayout(container, lp)
+            } catch (_: Exception) {
+            }
+        }
+        // The window also holds the reply bubble and the text box, so the transcript goes above those too.
+        val top = (layer.height - newY - container.height).coerceAtLeast(0)
+        liveTranscript?.placeNextTo(top, top + container.height, newX)
+    }
+
+    /** Shows whether the control bar is pinned. */
+    private fun stylePinButton(button: TextView, isPinned: Boolean) {
+        button.background = if (isPinned) {
+            roundedBg("#4F46E5", "#A5B4FC", radiusDp = 15f * barScale, strokeDp = 1f)
+        } else {
+            roundedBg("#1E293B", "#475569", radiusDp = 15f * barScale, strokeDp = 1f)
+        }
+        button.contentDescription = if (isPinned) "Unpin the bar" else "Pin the bar"
     }
 
     private fun buildTextInputDrawer(): LinearLayout {
@@ -539,43 +596,44 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
     }
 
-    private fun enableCapsuleDrag(handle: View, container: View, lp: WindowManager.LayoutParams) {
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
-        var dragging = false
+    /** Control bar that can be dragged from anywhere, buttons included, unless it is pinned. */
+    private inner class DraggableBar(context: Context) : LinearLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var startX = 0
+        private var startY = 0
+        private var touchX = 0f
+        private var touchY = 0f
+        private var isDragging = false
 
-        handle.setOnTouchListener { _, ev ->
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = track(ev)
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            track(ev)
+            return true
+        }
+
+        /** Follows the finger and returns whether this is a drag. */
+        private fun track(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = lp.x
-                    startY = lp.y
+                    startX = rootParams?.x ?: 0
+                    startY = rootParams?.y ?: 0
                     touchX = ev.rawX
                     touchY = ev.rawY
-                    dragging = false
-                    false
+                    isDragging = false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - touchX).toInt()
                     val dy = (touchY - ev.rawY).toInt()
-                    if (!dragging && (abs(dx) > dp(6) || abs(dy) > dp(6))) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        lp.x = startX + dx
-                        lp.y = (startY + dy).coerceAtLeast(dp(12))
-                        try {
-                            windowManager.updateViewLayout(container, lp)
-                        } catch (_: Exception) {
-                        }
-                        true
-                    } else {
-                        false
-                    }
+                    if (!isDragging && !prefs.isBarPinned) isDragging = abs(dx) > slop || abs(dy) > slop
+                    if (isDragging) moveBar(startX + dx, startY + dy)
                 }
-                else -> dragging
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) rootParams?.let { prefs.barPosition = it.x to it.y }
+                    isDragging = false
+                }
             }
+            return isDragging
         }
     }
 
@@ -598,6 +656,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         rootContainer = null
+        controlBar = null
         liveTranscript?.release()
         liveTranscript = null
         inkLayer?.let {
@@ -798,7 +857,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         val trace = TaskTrace()
 
+        /** Called on the main thread when the companion starts or stops. */
+        var runningChangeHook: (() -> Unit)? = null
+
         @Volatile
         var isRunningService: Boolean = false
+            private set(value) {
+                field = value
+                runningChangeHook?.invoke()
+            }
     }
 }

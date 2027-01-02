@@ -34,7 +34,7 @@
         <activity
             android:name=".ui.HistoryActivity"
             android:exported="false"
-            android:label="Gala history" />
+            android:label="History" />
 
         <service
             android:name=".service.MiniSkydiveAccessibilityService"
