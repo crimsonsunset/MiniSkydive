@@ -39,6 +39,10 @@ object ActionParser {
         "退出", "退出悬浮窗", "关闭悬浮窗", "关掉悬浮窗", "退出助手", "关闭助手", "关闭",
         "exit", "quit", "closeoverlay", "quitapp"
     )
+    /** Full utterance only: pauses mic listening without closing Gala (issue #15). */
+    private val PAUSE_LISTENING_PHRASES = setOf(
+        "stoplistening", "gotosleep", "停止聆听", "停止监听", "停止收听", "休眠", "睡觉",
+    )
     private val CLEAR_KEYWORDS = listOf(
         "清除画笔", "擦掉", "清除墨迹", "清屏", "把画擦掉", "clear ink", "clear screen", "erase ink"
     )
@@ -55,6 +59,13 @@ object ActionParser {
         val norm = utterance.trim().lowercase()
             .replace(Regex("[\\s。，！？,.!?…~～、]+"), "")
         return norm in EXIT_PHRASES
+    }
+
+    /** True when the user wants to mute the mic while keeping the overlay (not a task stop). */
+    fun matchPauseListening(utterance: String): Boolean {
+        val norm = utterance.trim().lowercase()
+            .replace(Regex("[\\s。，！？,.!?…~～、]+"), "")
+        return norm in PAUSE_LISTENING_PHRASES
     }
 
     fun matchInstantClear(utterance: String): ActionCommand? {

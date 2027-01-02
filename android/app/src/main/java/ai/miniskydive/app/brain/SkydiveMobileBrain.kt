@@ -32,6 +32,7 @@ interface ExecutorBridge {
     fun onStateChanged(state: BrainState, detail: String)
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
+    fun onPauseListeningRequested() {}
     fun onTaskStarted(goal: String) {}
     fun onTaskFinished() {}
 }
@@ -110,6 +111,13 @@ class SkydiveMobileBrain(
         if (ActionParser.matchInstantExit(text)) {
             interrupt(reason = "voice_exit", silent = true)
             bridge.onExitRequested()
+            return null
+        }
+
+        // 0b. Pause mic listening (final ASR only); narrower than task stop.
+        if (!isPartial && ActionParser.matchPauseListening(text)) {
+            interrupt(reason = "voice_pause_listening", silent = true)
+            bridge.onPauseListeningRequested()
             return null
         }
 
