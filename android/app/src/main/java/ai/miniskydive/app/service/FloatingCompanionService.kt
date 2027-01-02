@@ -161,15 +161,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             context = this,
             isReplyPlaying = { ttsSpeaking.get() },
             onSpeechStart = { preRoll ->
-                val isRequestRunning = liveSession.isRunning()
                 mainHandler.post {
                     // Speech after a pause can join the running request, so it must not count as a new, clean utterance.
-                    if (isRequestRunning) passwordGuard.check() else passwordGuard.onSpeechStart()
+                    if (liveSession.willJoinCurrentRequest()) passwordGuard.check() else passwordGuard.onSpeechStart()
                     historyEntry = null
                     stopTts()
                     if (brain.isRunning()) brain.interrupt("live_speech", silent = true)
+                    liveSession.onSpeechStart(preRoll)
                 }
-                liveSession.onSpeechStart(preRoll)
             },
             onSpeechAudio = { pcm -> liveSession.onSpeechAudio(pcm) },
             onSpeechEnd = { liveSession.onSpeechEnd() },
@@ -895,7 +894,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         if (isStreaming) {
             mainHandler.post { showBadge("● Streaming", "#FB7185", "#E11D48", canStop = true) }
         } else {
-            onStateChanged(if (brain.isLiveListening()) BrainState.LISTENING else BrainState.PAUSED, "")
+            mainHandler.post {
+                if (brain.isRunning()) return@post
+                onStateChanged(if (brain.isLiveListening()) BrainState.LISTENING else BrainState.PAUSED, "")
+            }
         }
     }
 

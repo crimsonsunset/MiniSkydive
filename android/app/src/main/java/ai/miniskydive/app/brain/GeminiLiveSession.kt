@@ -52,9 +52,17 @@ class GeminiLiveSession(
     private var lastTap = ""
     private var sameTapCount = 0
     private val reply = StringBuilder()
+    private var heardThisRequest = false
+    private var pendingAction: JSONObject? = null
 
     /** True while a request is running, which is the only time audio or the screen is sent. */
     fun isRunning(): Boolean = isStreaming
+
+    /**
+     * True when the next [onSpeechStart] will extend the current request (speech resumed before the first action)
+     * instead of replacing it. Call only from the main thread.
+     */
+    fun willJoinCurrentRequest(): Boolean = isStreaming && !hasCallThisStep && actionsSoFar.isEmpty()
 
     /** Turn live mode on and open a connection ahead of the first request. */
     fun start() = post {
@@ -96,8 +104,14 @@ class GeminiLiveSession(
         val earlierAudio = if (isStreaming && !hasCallThisStep && actionsSoFar.isEmpty()) requestAudio.toByteArray() else ByteArray(0)
         cancelJobs()
         if (settingsProvider().liveApiKey.isBlank()) {
+            endRequest()
             bridge.onAssistantSay(MISSING_KEY)
             return@post
+        }
+        val isJoin = earlierAudio.isNotEmpty()
+        if (!isJoin) {
+            heardThisRequest = false
+            pendingAction = null
         }
         log(if (earlierAudio.isEmpty()) "speech start" else "speech resumed")
         isSpeaking = true
@@ -181,6 +195,8 @@ class GeminiLiveSession(
         socket = null
         reply.clear()
         requestAudio.reset()
+        heardThisRequest = false
+        pendingAction = null
         setStreaming(false)
     }
 
@@ -298,6 +314,8 @@ class GeminiLiveSession(
             return
         }
         onHeard(text)
+        heardThisRequest = true
+        startPendingAction()
     }
 
     private fun onActionCall(event: JSONObject) {
@@ -305,6 +323,15 @@ class GeminiLiveSession(
         if (hasCallThisStep) return
         hasCallThisStep = true
         watchdog?.cancel()
+        pendingAction = event
+        startPendingAction()
+    }
+
+    /** Run the first action only after the heard transcript creates a history entry (#14). */
+    private fun startPendingAction() {
+        val event = pendingAction ?: return
+        if (actionsSoFar.isEmpty() && !heardThisRequest) return
+        pendingAction = null
         val arguments = try {
             JSONObject(event.optString("arguments"))
         } catch (_: Exception) {
