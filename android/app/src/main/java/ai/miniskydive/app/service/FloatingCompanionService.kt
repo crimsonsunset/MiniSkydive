@@ -2,6 +2,7 @@ package ai.miniskydive.app.service
 
 import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.ActionCommand
+import ai.miniskydive.app.brain.ActionParser
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
@@ -132,6 +133,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                     }
                     stopTts()
                     liveTranscript?.onFinal(text)
+                    if (ActionParser.matchPauseListening(text)) {
+                        historyEntry = null
+                        brain.onUserUtterance(text)
+                        return@post
+                    }
                     historyEntry = if (passwordGuard.maySaveSpeech()) history.begin(text) else null
                     brain.onUserUtterance(text)
                 }
@@ -906,6 +912,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun onExitRequested() {
         mainHandler.post { shutdownAndExit() }
+    }
+
+    /** Tear down the mic on the main thread; live-listening is cleared synchronously in the brain first. */
+    override fun onPauseListeningRequested() {
+        brain.setLiveListening(false)
+        if (Looper.myLooper() == mainHandler.looper) {
+            setVoiceLive(false)
+        } else {
+            mainHandler.post { setVoiceLive(false) }
+        }
     }
 
     /** The control bar is twice as big on glasses and tablets. On a phone that would not fit. */

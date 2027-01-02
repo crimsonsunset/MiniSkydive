@@ -24,6 +24,7 @@ import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.OutputStreamWriter
@@ -565,6 +566,39 @@ class SkydiveMobileBrainTest {
         assertTrue(ActionParser.matchInstantExit("exit"))
         assertFalse(ActionParser.matchInstantExit("退出微信"))
         assertFalse(ActionParser.matchInstantExit("关闭广告弹窗"))
+
+        assertTrue(ActionParser.matchPauseListening("stop listening"))
+        assertTrue(ActionParser.matchPauseListening("Go to sleep."))
+        assertTrue(ActionParser.matchPauseListening("停止聆听"))
+        assertFalse(ActionParser.matchPauseListening("stop"))
+        assertFalse(ActionParser.matchPauseListening("stop listening to music"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testVoicePauseListeningDoesNotLaunchTask() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        var pauseListeningCount = 0
+        val fakeBridge = object : ExecutorBridge {
+            override suspend fun captureScreen(): ScreenSnapshot? = null
+            override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?) = false
+            override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+            override fun onAssistantSay(text: String) {}
+            override fun onStateChanged(state: BrainState, detail: String) {}
+            override fun onPauseListeningRequested() {
+                pauseListeningCount++
+            }
+        }
+        val brain = SkydiveMobileBrain(
+            bridge = fakeBridge,
+            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1") },
+            scope = scope,
+            ioDispatcher = dispatcher,
+        )
+        brain.setLiveListening(true)
+        assertNull(brain.onUserUtterance("stop listening"))
+        assertEquals(1, pauseListeningCount)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
