@@ -152,13 +152,20 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             bridge = this,
             settingsProvider = { prefs.load() },
             onStreamingChanged = { isStreaming -> showLiveStreaming(isStreaming) },
-            onHeard = { text -> showFloatingBubble("Heard: $text", autoHideMs = 4500L) },
+            onHeard = { text ->
+                liveTranscript?.onFinal(text)
+                historyEntry = if (passwordGuard.maySaveSpeech()) history.begin(text) else null
+            },
         )
         liveMicrophone = LiveMicrophone(
             context = this,
             isReplyPlaying = { ttsSpeaking.get() },
             onSpeechStart = { preRoll ->
+                val isRequestRunning = liveSession.isRunning()
                 mainHandler.post {
+                    // Speech after a pause can join the running request, so it must not count as a new, clean utterance.
+                    if (isRequestRunning) passwordGuard.check() else passwordGuard.onSpeechStart()
+                    historyEntry = null
                     stopTts()
                     if (brain.isRunning()) brain.interrupt("live_speech", silent = true)
                 }
@@ -202,6 +209,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 if (intent.getBooleanExtra(EXTRA_FRESH, false)) brain.memory.clear()
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 if (text.isNotBlank()) {
+                    liveSession.stop()
                     historyEntry = if (passwordGuard.check()) null else history.begin(text)
                 }
                 brain.onUserUtterance(text)
@@ -356,6 +364,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             liveMicrophone.stop()
             liveSession.disable()
         } else if (isLiveMode) {
+            if (!brain.isRunning()) historyEntry = null
             liveSession.start()
             liveMicrophone.start()
         } else {
@@ -872,6 +881,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
     }
 
+    /** Draws the status badge, and shows the Stop button while there is something to stop. */
     private fun showBadge(title: String, textColor: String, borderColor: String, canStop: Boolean) {
         val badge = statusBadge ?: return
         badge.text = title

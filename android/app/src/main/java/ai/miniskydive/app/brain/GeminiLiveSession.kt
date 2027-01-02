@@ -366,8 +366,8 @@ class GeminiLiveSession(
     }
 
     private companion object {
-        const val MISSING_KEY = "Add an OpenRouter key for live mode in MiniSkydive first"
-        const val NO_SCREEN = "I can't see the screen. Turn on the MiniSkydive accessibility service first"
+        const val MISSING_KEY = "Add an OpenRouter key for Gemini Live mode in the app first"
+        const val NO_SCREEN = "I can't see the screen. Turn on the accessibility service first"
         const val FRAME_INTERVAL_MS = 1000L
         const val ANSWER_TIMEOUT_MS = 12_000L
         const val KEEP_WARM_MS = 5 * 60_000L
