@@ -32,6 +32,9 @@ interface ExecutorBridge {
     fun onStateChanged(state: BrainState, detail: String)
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
+    fun onPauseListeningRequested() {}
+    fun onTaskStarted(goal: String) {}
+    fun onTaskFinished() {}
 }
 
 class SkydiveMobileBrain(
@@ -63,7 +66,7 @@ class SkydiveMobileBrain(
         if (!isRunning()) {
             bridge.onStateChanged(
                 if (enabled) BrainState.LISTENING else BrainState.PAUSED,
-                if (enabled) "正在聆听指令…" else "已暂停"
+                if (enabled) "Listening…" else "Paused"
             )
         }
     }
@@ -87,7 +90,7 @@ class SkydiveMobileBrain(
         if (!isShutdown.get()) {
             bridge.onStateChanged(
                 if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE,
-                if (silent) "" else "已打断"
+                if (silent) "" else "Interrupted"
             )
         }
     }
@@ -111,11 +114,19 @@ class SkydiveMobileBrain(
             return null
         }
 
+        // 0b. Pause mic listening (final ASR only); narrower than task stop.
+        if (!isPartial && ActionParser.matchPauseListening(text)) {
+            liveListening.set(false)
+            interrupt(reason = "voice_pause_listening", silent = true)
+            bridge.onPauseListeningRequested()
+            return null
+        }
+
         // 1. Instant local zero-LLM stop phrase
         if (ActionParser.matchInstantStop(text)) {
             interrupt(reason = "voice_stop")
             if (!isPartial) {
-                bridge.onAssistantSay("已停止当前操作")
+                bridge.onAssistantSay("Stopped")
             }
             return null
         }
@@ -124,7 +135,7 @@ class SkydiveMobileBrain(
         ActionParser.matchInstantClear(text)?.let { clearCmd ->
             bridge.onOverlayCommand(clearCmd, null)
             if (!isPartial) {
-                bridge.onAssistantSay("已清除屏幕标注")
+                bridge.onAssistantSay("Cleared the screen drawings")
             }
             return null
         }
@@ -155,6 +166,7 @@ class SkydiveMobileBrain(
         val myGen = runGeneration.incrementAndGet()
         val job = scope.launch {
             try {
+                bridge.onTaskStarted(goal)
                 runClosedLoop(goal, myGen)
             } catch (_: CancellationException) {
                 // Clean immediate barge-in exit
@@ -162,13 +174,14 @@ class SkydiveMobileBrain(
                 if (!coroutineContext.isActive || runGeneration.get() != myGen || isShutdown.get()) {
                     return@launch
                 }
-                val msg = (e.message ?: "请求失败").take(140)
-                bridge.onAssistantSay("调用模型出错：$msg")
+                val msg = (e.message ?: "Request failed").take(140)
+                bridge.onAssistantSay("Model error: $msg")
                 bridge.onStateChanged(
                     if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE,
-                    "错误"
+                    "Error"
                 )
             } finally {
+                if (runGeneration.get() == myGen) bridge.onTaskFinished()
                 if (activeJob === coroutineContext[Job]) {
                     earlyLaunchedIntent = null
                 }
@@ -181,8 +194,8 @@ class SkydiveMobileBrain(
     private suspend fun runClosedLoop(goal: String, myGen: Long) {
         val settings = settingsProvider()
         if (settings.llmBaseUrl.isBlank()) {
-            bridge.onAssistantSay("请先在 MiniSkydive 设置中填写模型 Base URL 与 API Key")
-            bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "未配置模型")
+            bridge.onAssistantSay("Add the model Base URL and API key in the app first")
+            bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Model not set up")
             return
         }
 
@@ -192,6 +205,8 @@ class SkydiveMobileBrain(
         var lastExecutedCmd: ActionCommand? = null
         var duplicateActionStreak = 0
         var reflectionHint = ""
+        var lastActionWorked = true
+        var snapBeforeAction: ScreenSnapshot? = null
 
         while (totalSteps < maxSteps) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -201,21 +216,24 @@ class SkydiveMobileBrain(
             val rawSnap = bridge.captureScreen()
             if (runGeneration.get() != myGen || isShutdown.get()) return
             if (rawSnap == null) {
-                bridge.onAssistantSay("无法截取当前屏幕，请先开启 MiniSkydive 无障碍控屏服务")
-                bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "需要无障碍权限")
+                bridge.onAssistantSay("I can't see the screen. Turn on the accessibility service first")
+                bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "Accessibility access needed")
                 return
             }
 
             val promptSnap = applyCrosshairIfNeeded(rawSnap, lastExecutedCmd)
+            val isScreenUnchanged = snapBeforeAction?.jpegBytes?.contentEquals(rawSnap.jpegBytes) == true
+            snapBeforeAction = null
             val userTurnPrompt = buildFastStepPrompt(
                 goal = goal,
                 snap = promptSnap,
                 stepIndex = totalSteps,
                 lastCmd = lastExecutedCmd,
                 planHint = reflectionHint,
+                actionNote = describeLastAction(lastActionWorked, isScreenUnchanged),
             )
             memory.appendUser(userTurnPrompt, promptSnap)
-            val messages = memory.buildOpenAIMessages()
+            val messages = memory.buildOpenAIMessages(settings.assistantName)
 
             val lineParser = LineActionParser()
             val parsedCommands = mutableListOf<ActionCommand>()
@@ -259,6 +277,17 @@ class SkydiveMobileBrain(
                 // Model responded with plain prose instead of DSL command -> treat as direct spoken answer
                 val prose = rawOutput.trim()
                 memory.appendAssistant(prose.ifBlank { "noop" })
+                if (prose.contains("\"task_completed\"")) {
+                    // Some models answer a normal step with the SLOW_REFLECT JSON. Act on it, never read it aloud.
+                    val decision = OpenAICompatibleClient.parseReflectionJson(prose)
+                    if (decision.shouldContinue) {
+                        reflectionHint = decision.nextActionPlan
+                        totalSteps++
+                        continue
+                    }
+                    bridge.onAssistantSay(if (decision.taskCompleted) "Done: $goal" else decision.nextActionPlan.ifBlank { "I could not finish: $goal" })
+                    break
+                }
                 if (prose.isNotBlank()) {
                     bridge.onAssistantSay(prose.take(240))
                 }
@@ -311,7 +340,7 @@ class SkydiveMobileBrain(
                             duplicateActionStreak = 0
                         }
                         if (runGeneration.get() != myGen || isShutdown.get()) return
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -319,7 +348,7 @@ class SkydiveMobileBrain(
 
                         // Allow immediate `type` (focus-then-type pattern) in the same turn after 300ms focus settle
                         val nextVerb = parsedCommands.getOrNull(idx + 1)?.verb
-                        if (nextVerb == "type") {
+                        if (nextVerb == "type" && lastActionWorked) {
                             delay(300L)
                         } else {
                             delay(320L)
@@ -327,14 +356,14 @@ class SkydiveMobileBrain(
                         }
                     }
                     "type" -> {
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
                         burstSteps++
 
                         val nextCmd = parsedCommands.getOrNull(idx + 1)
-                        if (nextCmd != null && nextCmd.verb == "press" &&
+                        if (lastActionWorked && nextCmd != null && nextCmd.verb == "press" &&
                             nextCmd.keys.any { it in setOf("enter", "return", "search") }
                         ) {
                             delay(160L)
@@ -355,7 +384,7 @@ class SkydiveMobileBrain(
                         } else {
                             duplicateActionStreak = 0
                         }
-                        bridge.executeAction(cmd, rawSnap)
+                        lastActionWorked = bridge.executeAction(cmd, rawSnap)
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps++
@@ -374,7 +403,7 @@ class SkydiveMobileBrain(
                             } else {
                                 duplicateActionStreak = 0
                             }
-                            bridge.executeAction(cmd, rawSnap)
+                            lastActionWorked = bridge.executeAction(cmd, rawSnap)
                             lastExecutedCmd = cmd
                             didUiMutationInTurn = true
                             totalSteps++
@@ -386,6 +415,8 @@ class SkydiveMobileBrain(
                 }
                 idx++
             }
+
+            if (didUiMutationInTurn) snapBeforeAction = rawSnap
 
             // Decide whether we are finished, continuing fast burst, or running slow reflection
             if (sawDoneCmd != null && !didUiMutationInTurn) {
@@ -407,18 +438,18 @@ class SkydiveMobileBrain(
             if (needSlowReflection && totalSteps < maxSteps) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 if (runGeneration.get() != myGen || isShutdown.get()) return
-                bridge.onStateChanged(BrainState.PLANNING, "正在验证执行结果…")
+                bridge.onStateChanged(BrainState.PLANNING, "Checking the result…")
                 val verifySnap = bridge.captureScreen() ?: rawSnap
                 if (runGeneration.get() != myGen || isShutdown.get()) return
                 val verifyAnnotated = applyCrosshairIfNeeded(verifySnap, lastExecutedCmd)
                 val reflectPrompt = "[MODE: SLOW_REFLECT]\n" +
                     "User goal: $goal\n" +
-                    "Last action: `${lastExecutedCmd?.raw ?: "none"}`.\n" +
+                    "Last action: `${lastExecutedCmd?.raw ?: "none"}`. ${describeLastAction(lastActionWorked, false)}\n" +
                     "Inspect the latest phone screenshot (${verifyAnnotated.width}x${verifyAnnotated.height} px) and return JSON ONLY: " +
                     "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}"
 
                 memory.appendUser(reflectPrompt, verifyAnnotated)
-                val reflectMessages = memory.buildOpenAIMessages()
+                val reflectMessages = memory.buildOpenAIMessages(settings.assistantName)
                 val decision = withContext(ioDispatcher) {
                     transport.reflectLowThinking(settings, reflectMessages)
                 }
@@ -428,10 +459,12 @@ class SkydiveMobileBrain(
                 )
 
                 burstSteps = 0
+                // A check without an action still counts, or a model that keeps repeating itself never reaches maxSteps.
+                if (!didUiMutationInTurn) totalSteps++
                 if (decision.taskCompleted) {
                     if (spokenTextsInTurn.isEmpty()) {
                         val doneText = sawDoneCmd?.text?.trim().orEmpty()
-                        bridge.onAssistantSay(doneText.ifEmpty { "已完成：$goal" })
+                        bridge.onAssistantSay(doneText.ifEmpty { "Done: $goal" })
                     }
                     break
                 }
@@ -448,7 +481,7 @@ class SkydiveMobileBrain(
         if (runGeneration.get() == myGen && !isShutdown.get()) {
             bridge.onStateChanged(
                 if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE,
-                if (liveListening.get()) "正在聆听指令…" else "就绪"
+                if (liveListening.get()) "Listening…" else "Ready"
             )
         }
     }
@@ -463,12 +496,23 @@ class SkydiveMobileBrain(
         }
     }
 
+    /** Tell the model when its previous action did nothing, so it stops or tries something else. */
+    private fun describeLastAction(worked: Boolean, isScreenUnchanged: Boolean): String {
+        if (!worked) return "The previous action FAILED. Do not assume it happened."
+        if (isScreenUnchanged) {
+            return "The screen did NOT change after the previous action. Do not repeat it: " +
+                "a list that no longer scrolls is at its end, and a tap that did nothing missed its target."
+        }
+        return ""
+    }
+
     private fun buildFastStepPrompt(
         goal: String,
         snap: ScreenSnapshot,
         stepIndex: Int,
         lastCmd: ActionCommand?,
         planHint: String,
+        actionNote: String,
     ): String {
         val sb = StringBuilder()
         sb.append("[MODE: FAST_ACTION]\n")
@@ -482,6 +526,7 @@ class SkydiveMobileBrain(
                 ""
             }
             sb.append("Previous action: `${lastCmd.raw}`$crossNote.\n")
+            if (actionNote.isNotEmpty()) sb.append(actionNote).append('\n')
             sb.append("Continue achieving user goal: $goal")
         }
         if (planHint.isNotBlank()) {

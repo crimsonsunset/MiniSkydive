@@ -71,7 +71,8 @@ local_profile = "sensevoice-small"
 endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
-language = ""
+language = "en"
+keywords = ["Cursor", "XR Flow", "MiniSkydive", "Skydive", "Aura", "XREAL"]
 
 [tts]
 # Optional voice reply output (`native` = zero-size OS TTS, `http` = OpenAI-compatible /v1/audio/speech)
@@ -94,7 +95,7 @@ post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)
-proactive_screen_watch = true
+proactive_screen_watch = false
 watch_min_interval_s = 0.6
 watch_min_change_ratio = 0.03
 watch_post_action_cooldown_s = 0.8
@@ -108,6 +109,6 @@ early_action_on_partial = true
 early_action_min_chars = 3
 early_action_max_per_utterance = 5
 # Slow-model memory interval recall & controlled bash tool
-allow_slow_bash = true
+allow_slow_bash = false
 slow_bash_timeout_s = 30.0
 slow_max_tool_rounds = 12

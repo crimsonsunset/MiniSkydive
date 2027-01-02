@@ -3,16 +3,22 @@ package ai.miniskydive.app.service
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.LlmTransport
 import ai.miniskydive.app.brain.LocalSpeechEngine
+import ai.miniskydive.app.brain.RealtimeSpeechClient
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +49,20 @@ class VoiceInputController(
     private val localSpeech = LocalSpeechEngine(appContext.assets)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeningEnabled = AtomicBoolean(false)
+    private val realtimeSpeech = RealtimeSpeechClient(
+        scope = scope,
+        onPartial = { text ->
+            if (listeningEnabled.get()) {
+                debugLog("partial", text)
+                onTranscript(text, true)
+            }
+        },
+        onFinal = ::deliverFinal,
+        onError = { message ->
+            debugLog("error", message)
+            if (listeningEnabled.get()) onStatusError(message)
+        },
+    )
     private var sessionJob: Job? = null
     private var captureJob: Job? = null
 
@@ -53,7 +73,7 @@ class VoiceInputController(
             try {
                 localSpeech.ensureInitialized()
             } catch (e: Throwable) {
-                onStatusError("离线语音模型加载失败: ${e.message ?: "unknown"}")
+                onStatusError("Could not load the offline speech model: ${e.message ?: "unknown"}")
             }
         }
     }
@@ -71,9 +91,11 @@ class VoiceInputController(
                 localSpeech.ensureInitialized()
                 localSpeech.resetVad()
             } catch (e: Throwable) {
-                onStatusError("离线语音引擎初始化异常: ${e.message ?: "unknown"}")
+                onStatusError("Could not start the offline speech engine: ${e.message ?: "unknown"}")
                 return@launch
             }
+
+            settingsProvider().let { if (usesRealtime(it)) realtimeSpeech.prewarm(it) }
 
             val sampleRate = 16000
             val minBuf = AudioRecord.getMinBufferSize(
@@ -82,7 +104,7 @@ class VoiceInputController(
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
-                onStatusError("麦克风初始化失败，请检查录音权限")
+                onStatusError("Could not start the microphone. Check its permission")
                 return@launch
             }
             val shortWin = ShortArray(512)
@@ -101,7 +123,7 @@ class VoiceInputController(
                         (minBuf * 2).coerceAtLeast(sampleRate * 2)
                     )
                 } catch (e: Exception) {
-                    onStatusError("无法打开麦克风: ${e.message}")
+                    onStatusError("Could not open the microphone: ${e.message}")
                     delay(reopenBackoffMs)
                     reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2500L)
                     continue
@@ -136,9 +158,16 @@ class VoiceInputController(
                 var consecutiveReadErrors = 0
                 var consecutiveZeroWindows = 0
                 var needReopen = false
+                var isStreaming = false
+                val preRoll = ArrayDeque<FloatArray>()
+                recorder.addOnRoutingChangedListener(
+                    { routing: AudioRouting -> logMic(routing.routedDevice) },
+                    Handler(Looper.getMainLooper())
+                )
 
                 try {
                     recorder.startRecording()
+                    logMic(recorder.routedDevice)
                     reopenBackoffMs = 350L
                     localSpeech.resetVad()
 
@@ -170,6 +199,10 @@ class VoiceInputController(
                                 voicedWindows = 0
                                 bargeInFired = false
                                 localSpeech.resetVad()
+                            }
+                            if (isStreaming) {
+                                isStreaming = false
+                                realtimeSpeech.cancel()
                             }
                             continue
                         }
@@ -213,6 +246,33 @@ class VoiceInputController(
                             bargeInFired = false
                         }
 
+                        preRoll.addLast(floatWin.copyOf())
+                        if (!isStreaming && speaking && winDbfs >= segmentThreshold) {
+                            val cfg = settingsProvider()
+                            if (usesRealtime(cfg)) {
+                                isStreaming = true
+                                debugLog("speech_start")
+                                realtimeSpeech.begin(cfg)
+                            }
+                        }
+                        if (isStreaming) {
+                            preRoll.forEach(realtimeSpeech::append)
+                            preRoll.clear()
+                        } else if (preRoll.size > PRE_ROLL_WINDOWS) {
+                            preRoll.removeFirst()
+                        }
+
+                        if (isStreaming && (completedSegments.isNotEmpty() || !speaking)) {
+                            isStreaming = false
+                            if (completedSegments.any { segmentRmsDbfs(it) >= segmentThreshold }) {
+                                debugLog("speech_end")
+                                realtimeSpeech.commit()
+                            } else {
+                                realtimeSpeech.cancel()
+                            }
+                            continue
+                        }
+
                         for (seg in completedSegments) {
                             if (listeningEnabled.get() && segmentRmsDbfs(seg) >= segmentThreshold) {
                                 dispatchSegment(sessionScope, seg, sampleRate)
@@ -222,6 +282,7 @@ class VoiceInputController(
                 } catch (_: Exception) {
                     needReopen = true
                 } finally {
+                    if (isStreaming) realtimeSpeech.cancel()
                     try {
                         aec?.release()
                     } catch (_: Exception) {
@@ -249,6 +310,8 @@ class VoiceInputController(
         targetScope.launch {
             if (!listeningEnabled.get()) return@launch
             val cfg = settingsProvider()
+            if (usesRealtime(cfg)) return@launch
+            debugLog("speech_end")
             try {
                 val text = if (cfg.asrMode == "remote" && cfg.asrEndpoint.isNotBlank()) {
                     val pcm = floatsToPcm16Le(samples)
@@ -257,24 +320,42 @@ class VoiceInputController(
                     localSpeech.decodeFloatSamples(samples, sampleRate)
                 }
                 if (!listeningEnabled.get() || !isActive) return@launch
-                val cleaned = text.trim()
-                if (cleaned.isNotEmpty() && !isVoiceFiller(cleaned)) {
-                    onTranscript(cleaned, false)
-                }
+                deliverFinal(text)
             } catch (e: Exception) {
                 if (listeningEnabled.get() && isActive) {
-                    onStatusError("语音识别出错: ${(e.message ?: "unknown").take(90)}")
+                    onStatusError("Speech recognition error: ${(e.message ?: "unknown").take(90)}")
                 }
             }
         }
     }
 
+    /** Pass a complete utterance on, unless listening stopped or it is only filler. */
+    private fun deliverFinal(text: String) {
+        debugLog("final", text)
+        val cleaned = text.trim()
+        if (listeningEnabled.get() && cleaned.isNotEmpty() && !isVoiceFiller(cleaned)) {
+            onTranscript(cleaned, false)
+        }
+    }
+
+    /** Log which microphone Android really routed to this recording. */
+    private fun logMic(device: AudioDeviceInfo?) {
+        Log.i(TAG, "mic type=${device?.type} name=${device?.productName} address=${device?.address} id=${device?.id}")
+    }
+
+    /** Log speech timing and text, only after `adb shell setprop log.tag.MiniSkydiveSpeech DEBUG`. */
+    private fun debugLog(event: String, text: String = "") {
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "$event|$text")
+    }
+
+    /** Stop listening and discard anything not yet confirmed. */
     fun stop() {
         listeningEnabled.set(false)
         captureJob?.cancel()
         captureJob = null
         sessionJob?.cancel()
         sessionJob = null
+        realtimeSpeech.close()
     }
 
     fun release() {
@@ -284,6 +365,14 @@ class VoiceInputController(
     }
 
     companion object {
+        private const val TAG = "MiniSkydiveSpeech"
+
+        /** About 0.5 s kept from before speech is detected, so the first word is not clipped. */
+        private const val PRE_ROLL_WINDOWS = 16
+
+        private fun usesRealtime(cfg: AgentSettings): Boolean =
+            cfg.asrMode == "remote" && RealtimeSpeechClient.isRealtimeEndpoint(cfg.asrEndpoint)
+
         private val FILLER_WORDS = setOf(
             "嗯", "啊", "呃", "哦", "唉", "喂", "哈", "嗯哼", "好", "好的", "行", "是", "对", "嗯嗯",
             "uh", "um", "hm", "hmm", "ah", "oh", "ok", "okay", "yeah", "yep", "yes", "no", "hi"
